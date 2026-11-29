@@ -1,6 +1,6 @@
 # STATUS — PhysFlix SPM
 
-Last updated: 2026-11-28
+Last updated: 2026-11-29
 
 ## ✅ Done
 - Teacher requests from account menu: full name, school name and unique school code with Developer-approved change requests; pending/approved/rejected lifecycle.
@@ -48,3 +48,7 @@ Acceptance:
 - Migration `202611280001_school_code_requests.sql` applied and recorded in production; anonymous access denied, verified Developer checks retained, stale reviews and code collisions rejected.
 - Checks passed: PGlite authorization/approval/rejection/collision/routing/report-preservation suite, focused lint, production build, mocked mobile/desktop UI including status refresh, production migration/permission checks.
 - Commit `c92f773` pushed to all three remotes. Vercel production `dpl_4VNUkMm2i6qqXuNj1ghhSM2fiBED` READY at https://physflix.vercel.app. Next: monitor first real school-code request and Developer decision.
+
+## Hub checkpoint — 2026-11-29
+- PROJECT_FLOW.md dan ROADMAP.md diselaraskan dengan release produksi; checkpoint PhysFlix SPM dihantar ke http://localhost:20130.
+- Next quest: pantau permohonan kod sebenar dan tunggu prompt pembangunan baharu.

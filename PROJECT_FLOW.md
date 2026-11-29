@@ -1,7 +1,7 @@
 # 🧭 PROJECT FLOW & LIVING ARCHITECTURE: PHYSFLIX SPM
 
-> **Status Semasa:** FASA 4 (Integrasi ToyyibPay FPX & Developer Analytic Board) ✅ SELESAI | FASA 5 (Ujian Aliran Penuh Pembayaran Live & Video Player Hardening) 🔄 SEDIA DIMULAKAN  
-> **Tarikh Kemas Kini Terakhir:** 2026-09-24  
+> **Status Semasa:** Mod Guru, laporan pelajar dan permohonan tukar Kod Sekolah ✅ LIVE | Pemantauan penggunaan sebenar ⏳  
+> **Tarikh Kemas Kini Terakhir:** 2026-11-29  
 > **Direktori Utama Projek:** `/Users/halimroslan/Desktop/Kod Sumber (Antigravity)/PhysFlix SPM`  
 > **Aplikasi Live (Vercel):** [https://physflix.vercel.app](https://physflix.vercel.app)  
 > **Pangkalan Data:** Supabase PostgreSQL (`yzurojadggyoxyxmmwof`)  
@@ -76,7 +76,7 @@ Platform penstriman video pengajaran Fizik SPM interaktif bertaraf premium ("Net
 - Aktivasi produksi selesai pada 2026-11-25: kedua-dua migrasi telah dijalankan dan ujian peranan/RLS pada produksi lulus.
 
 ### Kelulusan Akaun Guru
-- Hanya pembangun `abdulhalimroslan@gmail.com` yang e-melnya disahkan boleh menilai permohonan melalui kad **Permohonan Akaun Guru** dalam Analytic Board. Kad memaparkan permohonan menunggu, nama penuh, sekolah, kod, ID akaun, tarikh serta butang Luluskan/Tolak.
+- Hanya pembangun `abdulhalimroslan@gmail.com` dan `ahalimroslan@gmail.com` yang e-melnya disahkan boleh menilai permohonan melalui kad **Permohonan Akaun Guru** dalam Analytic Board. Kad memaparkan permohonan menunggu, nama penuh, sekolah, kod, ID akaun, tarikh serta butang Luluskan/Tolak.
 - Akaun superadmin lain tidak mendapat hak kelulusan. SQL mengesahkan identiti melalui `auth.users`, bukan profil atau metadata pelanggan.
 - Status pending/approved/rejected. Guru boleh menyemak status dan menghantar semula permohonan ditolak; perubahan nama/sekolah selepas lulus memerlukan semakan semula.
 - Kod belum lulus tidak boleh menerima laporan; RLS menyekat akses laporan guru belum lulus. Semakan permohonan yang berubah ditolak untuk mengelakkan kelulusan maklumat lapuk.
@@ -87,3 +87,13 @@ Platform penstriman video pengajaran Fizik SPM interaktif bertaraf premium ("Net
 - Akaun pembangun abdulhalimroslan@gmail.com disahkan dalam auth.users.
 - Ujian transaksi produksi dengan peranan authenticated membuktikan permohonan, Lulus/Tolak, penghantaran semula, laporan video/kuiz, semakan lapuk dan pengasingan RLS. Semua rekod ujian dibatalkan melalui ROLLBACK.
 - Endpoint RPC kini tersedia; capaian tanpa log masuk ditolak dengan 401/42501. Aktivasi DB tidak memerlukan deploy semula Vercel.
+
+### Checkpoint 2026-11-29
+- Dashboard Guru: laporan pelajar tertutup secara lalai; klik nama untuk buka video/peratus dan kuiz/markah.
+- Dua Developer disahkan: `abdulhalimroslan@gmail.com` dan `ahalimroslan@gmail.com`; Superadmin lain tidak diberi hak semakan.
+- Guru diluluskan memohon kod baharu di Menu akaun → Profil Guru → Mohon Tukar Kod Sekolah. Developer semak melalui Permohonan Akaun Guru.
+- Kod semasa dan akses guru kekal aktif semasa semakan; kelulusan menukar kod secara atomik. Laporan kekal terikat kepada UUID guru. Kod unik dan timestamp permohonan menghalang pertindihan serta semakan lapuk.
+- Migrasi produksi aktif: `202611250001`, `202611250002`, `202611250003`, `202611280001`. Jangan jalankan semula CREATE mentah.
+- Release ciri `c92f773`, dokumentasi `5b3d7f6`; semua tiga remote disegerakkan. Vercel `dpl_4VNUkMm2i6qqXuNj1ghhSM2fiBED` READY di https://physflix.vercel.app.
+- Bukti sesi pembangunan: build, lint terfokus, PGlite suite, UI desktop/mudah alih olokan dan semakan izin produksi lulus. Tiada ujian baharu diperlukan untuk checkpoint dokumentasi.
+- Seterusnya: pantau permohonan tukar kod sebenar dan keputusan Developer; tunggu arahan pembangunan baharu.

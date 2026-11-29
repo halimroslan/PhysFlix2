@@ -1,6 +1,6 @@
 # 🗺️ ROADMAP & MILESTONES: PHYSFLIX SPM
 
-## Fasa Semasa: Fasa 4 Selesai ✅ | Fasa 5 Sedia Dimulakan 🔄
+## Fasa Semasa: Mod Guru & Pertukaran Kod Sekolah LIVE ✅ | Pemantauan Penggunaan Sebenar
 
 ---
 
@@ -51,7 +51,14 @@
 - [x] Snapshot video/peratus tontonan dan kuiz/peratus markah, penghantaran semula.
 - [x] Migrasi SQL, RLS, simpanan keputusan kuiz serta ujian tempatan.
 - [x] Jalankan migrasi pada Supabase produksi dan sahkan aliran menggunakan peranan auth guru/pelajar serta pembangun dalam transaksi ujian yang dibatalkan.
-- [x] Kad Permohonan Akaun Guru dalam Analytic Board; hanya pembangun abdulhalimroslan@gmail.com boleh Luluskan/Tolak.
+- [x] Kad Permohonan Akaun Guru dalam Analytic Board; hanya Developer abdulhalimroslan@gmail.com dan ahalimroslan@gmail.com boleh Luluskan/Tolak.
 - [x] Status pending/approved/rejected, semakan status, penghantaran semula dan semakan semula perubahan profil.
 - [x] Kad laporan minimal dengan details/summary; ujian kelulusan SQL dan UI desktop/mudah alih.
 - [x] Aktifkan kedua-dua migrasi sekolah/guru pada Supabase produksi.
+
+### Milestone 7: Pertukaran Kod Sekolah — LIVE (2026-11-28)
+- [x] Permohonan kod baharu untuk guru diluluskan, semakan status dan hantar semula.
+- [x] Kelulusan/penolakan oleh kedua-dua Developer; kod lama aktif sehingga lulus.
+- [x] Kod unik, semakan lapuk ditolak dan laporan pelajar dikekalkan.
+- [x] Migrasi `202611280001` aktif, ujian DB/UI/build/lint lulus, GitHub dan Vercel dikemas kini.
+- [ ] Pantau permohonan kod sebenar pertama serta keputusan Developer.

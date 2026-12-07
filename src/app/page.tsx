@@ -35,7 +35,7 @@ function MainDashboard() {
     loading,
     isSuperAdmin,
     isPremium,
-    unlockPremium,
+    refreshPremiumStatus,
     isTrialActive,
     hasTrialStarted,
     isTrialExpired,
@@ -60,19 +60,19 @@ function MainDashboard() {
   const [showPaymentSuccessToast, setShowPaymentSuccessToast] = useState(false);
   const [showTrialWelcomeToast, setShowTrialWelcomeToast] = useState<{ show: boolean; expiresAt: string }>({ show: false, expiresAt: "" });
 
-  // Check for successful payment callback from ToyyibPay
+  // Verify payment status authoritatively from database on return from ToyyibPay (never unlock from URL alone)
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get("payment") === "success") {
-        if (unlockPremium) {
-          unlockPremium();
+    if (typeof window === "undefined" || !user?.id) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("payment") === "success") {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      void refreshPremiumStatus().then((confirmed) => {
+        if (confirmed) {
+          setShowPaymentSuccessToast(true);
         }
-        setShowPaymentSuccessToast(true);
-        window.history.replaceState({}, document.title, window.location.pathname);
-      }
+      });
     }
-  }, [unlockPremium]);
+  }, [user?.id, refreshPremiumStatus]);
 
   const handleNavigateToQaReply = (videoId: string, questionId: string) => {
     const lesson = findLessonByVideoId(videoId);

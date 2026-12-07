@@ -1,24 +1,51 @@
 import { NextRequest, NextResponse } from "next/server";
-import { supabase, isSupabaseConfigured } from "@/lib/supabase";
-
-export const DEV_TEST_EMAILS = [
-  "ahalimroslan@gmail.com",
-  "abdulhalimroslan@gmail.com",
-  "g-41192875@moe-dl.edu.my",
-  "aimkmb@gmail.com"
-];
+import {
+  checkRateLimit,
+  createUserSupabaseClient,
+  getSupabaseAdminClient,
+  getVerifiedRequestAuth,
+  resolveSafeAppOrigin,
+} from "@/lib/serverAuth";
+import { getToyyibPayConfig, signReturnState } from "@/lib/toyyibpay";
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { userId, userEmail, userName, userPhone, isDevTest } = body;
+    const auth = await getVerifiedRequestAuth(req);
+    if (!auth) {
+      return NextResponse.json(
+        { error: "Pengesahan akaun diperlukan. Sila log masuk semula." },
+        { status: 401 }
+      );
+    }
 
-    const emailClean = (userEmail || "").toLowerCase().trim();
-    const isDev = DEV_TEST_EMAILS.includes(emailClean);
+    const limit = checkRateLimit(`create-bill:${auth.user.id}`, 10, 10 * 60 * 1000);
+    if (!limit.allowed) {
+      return NextResponse.json(
+        { error: "Terlalu banyak cubaan mencipta bil. Sila tunggu sebentar." },
+        { status: 429, headers: { "Retry-After": String(limit.retryAfterSec) } }
+      );
+    }
+
+    const config = getToyyibPayConfig();
+    if (!config) {
+      console.error("ToyyibPay configuration missing in environment variables.");
+      return NextResponse.json(
+        { error: "Konfigurasi gerbang pembayaran tidak lengkap di pelayan." },
+        { status: 500 }
+      );
+    }
+
+    const body = await req.json();
+    const { userName, userPhone } = body || {};
+
+    // Always derive identity & pricing tier from the verified Supabase JWT, never from client body.
+    const userId = auth.user.id;
+    const emailClean = auth.email;
+    const isDev = auth.isDevTest;
 
     // Validation for User Name and Phone Number (Wajib diisi secara manual)
-    const cleanName = (userName || "").trim();
-    let rawPhone = (userPhone || "").toString().trim().replace(/[-\s]/g, "");
+    const cleanName = typeof userName === "string" ? userName.trim().slice(0, 120) : "";
+    const rawPhone = (userPhone ?? "").toString().trim().replace(/[-\s]/g, "");
     const phoneDigits = rawPhone.replace(/\D/g, "");
 
     if (!cleanName || cleanName.length < 3) {
@@ -28,7 +55,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!phoneDigits || phoneDigits.length < 10 || !phoneDigits.startsWith("01")) {
+    if (!phoneDigits || phoneDigits.length < 10 || phoneDigits.length > 11 || !phoneDigits.startsWith("01")) {
       return NextResponse.json(
         { error: "Sila masukkan nombor telefon yang sah (contoh: 0123456789 atau 01112345678)." },
         { status: 400 }
@@ -36,45 +63,53 @@ export async function POST(req: NextRequest) {
     }
 
     const cleanPhone = phoneDigits;
+    const orderId = isDev ? `DEV-T5-${Date.now()}` : `PFX-T5-${Date.now()}`;
 
-    // Save/update phone number and full name in Supabase profiles table if available
-    if (isSupabaseConfigured && userId) {
+    // Save/update payer's own display_name & phone_number via authenticated RLS client.
+    try {
+      const userClient = createUserSupabaseClient(auth.token);
+      await userClient
+        .from("profiles")
+        .update({
+          display_name: cleanName,
+          phone_number: cleanPhone,
+        })
+        .eq("id", userId);
+    } catch (err) {
+      console.warn("Could not save phone_number to profile:", err);
+    }
+
+    // Record pending order ID server-side when service role is configured so webhook callback can match reliably.
+    const adminClient = getSupabaseAdminClient();
+    if (adminClient) {
       try {
-        await supabase
+        await adminClient
           .from("profiles")
-          .update({
-            display_name: cleanName,
-            phone_number: cleanPhone,
-          })
+          .update({ premium_order_id: orderId })
           .eq("id", userId);
       } catch (err) {
-        console.warn("Could not save phone_number to profile:", err);
+        console.warn("Could not record pending premium_order_id:", err);
       }
     }
 
-    const secret = process.env.TOYYIBPAY_SECRET_KEY || "j3eykoye-lkcf-af90-dwcv-t0ad5e9d5ys8";
-    const category = process.env.TOYYIBPAY_CATEGORY_CODE || "41559qlh";
-    const toyyibUrl = process.env.TOYYIBPAY_URL || "https://toyyibpay.com";
+    const origin = resolveSafeAppOrigin(req);
+    const sig = signReturnState(userId, orderId);
 
-    // Determine host for redirect URLs
-    const origin = req.nextUrl.origin || "https://physflix.vercel.app";
-    const orderId = isDev ? `DEV-T5-${Date.now()}` : `PFX-T5-${Date.now()}`;
-
-    const returnUrl = `${origin}/api/payment/toyyibpay/return?userId=${encodeURIComponent(userId || "")}&email=${encodeURIComponent(userEmail || "")}&orderId=${encodeURIComponent(orderId)}`;
+    const returnUrl = `${origin}/api/payment/toyyibpay/return?userId=${encodeURIComponent(userId)}&orderId=${encodeURIComponent(orderId)}&sig=${encodeURIComponent(sig)}`;
     const callbackUrl = `${origin}/api/payment/toyyibpay/callback`;
 
-    // 199 cents (RM 1.99) for developer accounts, 3000 cents (RM 30.00) for public
+    // 199 cents (RM 1.99) strictly for verified developer accounts, 3000 cents (RM 30.00) for public
     const billAmountCents = isDev ? "199" : "3000";
     const billName = isDev ? "PhysFlix T5 SPM (Ujian Dev)" : "PhysFlix T5 SPM (1 Tahun)";
-    const billDescription = isDev 
-      ? "Ujian Transaksi FPX Pembangun PhysFlix" 
+    const billDescription = isDev
+      ? "Ujian Transaksi FPX Pembangun PhysFlix"
       : "Akses Penuh 29 Modul Video Fizik SPM Tingkatan 5";
 
     const formData = new URLSearchParams({
-      userSecretKey: secret,
-      categoryCode: category,
-      billName: billName,
-      billDescription: billDescription,
+      userSecretKey: config.secretKey,
+      categoryCode: config.categoryCode,
+      billName,
+      billDescription,
       billPriceSetting: "1",
       billPayorInfo: "1",
       billAmount: billAmountCents,
@@ -84,59 +119,59 @@ export async function POST(req: NextRequest) {
       billTo: cleanName,
       billEmail: emailClean || "pelajar@physflix.com",
       billPhone: cleanPhone,
-      billPaymentChannel: "0" // FPX
+      billPaymentChannel: "0", // FPX
     });
 
-    const response = await fetch(`${toyyibUrl}/index.php/api/createBill`, {
+    const response = await fetch(`${config.baseUrl}/index.php/api/createBill`, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "PhysFlix/1.0"
+        "User-Agent": "PhysFlix/1.0",
       },
-      body: formData.toString()
+      body: formData.toString(),
+      signal: AbortSignal.timeout(10000),
     });
 
     const rawText = await response.text();
-    let data;
+    let data: unknown;
     try {
       data = JSON.parse(rawText);
-    } catch (e) {
-      console.error("Failed to parse ToyyibPay response:", rawText);
+    } catch {
+      console.error("Failed to parse ToyyibPay createBill response.");
       return NextResponse.json(
-        { error: "Ralat format dari ToyyibPay", details: rawText },
+        { error: "Ralat komunikasi dengan gerbang ToyyibPay." },
         { status: 502 }
       );
     }
 
-    if (Array.isArray(data) && data[0]?.BillCode) {
+    if (Array.isArray(data) && typeof data[0]?.BillCode === "string" && /^[A-Za-z0-9_-]{4,40}$/.test(data[0].BillCode)) {
       const billCode = data[0].BillCode;
-      const paymentUrl = `${toyyibUrl}/${billCode}`;
+      const paymentUrl = `${config.baseUrl}/${billCode}`;
       return NextResponse.json({
         success: true,
         billCode,
         paymentUrl,
         orderId,
         amount: isDev ? "RM 1.99" : "RM 30.00",
-        isDev
+        isDev,
       });
     }
 
-    if (data?.status === "error") {
+    if (typeof data === "object" && data !== null && "status" in data && (data as { status?: string }).status === "error") {
       return NextResponse.json(
-        { error: data.msg || "Gagal mencipta bil ToyyibPay" },
+        { error: "Gagal mencipta bil ToyyibPay. Sila semak maklumat dan cuba lagi." },
         { status: 400 }
       );
     }
 
     return NextResponse.json(
-      { error: "Maklum balas tidak dijangka dari ToyyibPay", raw: data },
-      { status: 500 }
+      { error: "Maklum balas tidak dijangka dari ToyyibPay." },
+      { status: 502 }
     );
-
-  } catch (error: any) {
+  } catch (error) {
     console.error("ToyyibPay createBill API error:", error);
     return NextResponse.json(
-      { error: error.message || "Ralat pelayan dalaman" },
+      { error: "Ralat pelayan dalaman semasa mencipta bil." },
       { status: 500 }
     );
   }

@@ -34,7 +34,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const { lang, toggleLang, t } = useLanguage();
   const { account: teacherAccount, setAccount: setTeacherAccount } = useTeacherAccount();
   const [teacherModalOpen, setTeacherModalOpen] = useState(false);
-  const { user, logout } = useAuth();
+  const { user, logout, isSuperAdmin } = useAuth();
   const [searchValue, setSearchValue] = useState("");
   const [isScrolled, setIsScrolled] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -73,9 +73,6 @@ export const Navbar: React.FC<NavbarProps> = ({
     if (onSearchChange) onSearchChange(e.target.value);
   };
 
-  const userEmail = user?.email?.toLowerCase().trim() || "";
-  const isSuperAdmin = ["ahalimroslan@gmail.com", "abdulhalimroslan@gmail.com", "g-41192875@moe-dl.edu.my"].includes(userEmail);
-
   const navLinks = [
     { id: "home", label: "Laman Utama" },
     { id: "form4", label: "Tingkatan 4" },
@@ -93,7 +90,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   const handleNavClick = (id: string) => {
     if (id === "experiments") {
-      window.open("https://myphysicstutor2.vercel.app/#myhomephysicslab", "_blank");
+      window.open("https://myphysicstutor2.vercel.app/#myhomephysicslab", "_blank", "noopener,noreferrer");
     } else if (onTabChange) {
       onTabChange(id);
     }

@@ -7,7 +7,7 @@ import { canReviewTeacherRequests, reportError, TeacherAccount } from '@/lib/sch
 
 export function TeacherRequestsCard() {
   const { user } = useAuth();
-  const allowed = canReviewTeacherRequests(user?.email);
+  const allowed = Boolean(user?.emailVerified) && canReviewTeacherRequests(user?.email);
   const [requests, setRequests] = useState<TeacherAccount[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);

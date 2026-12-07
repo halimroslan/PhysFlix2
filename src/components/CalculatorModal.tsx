@@ -4,6 +4,79 @@ import React, { useState } from "react";
 import { X, Calculator } from "lucide-react";
 import { useLanguage } from "@/context/LanguageContext";
 
+/**
+ * Safe recursive-descent arithmetic parser supporting +, -, *, /, parentheses,
+ * decimals, and scientific notation (e.g. 3e8). Never uses eval() or Function().
+ */
+export function evaluateSafeMath(expression: string): number {
+  const input = expression.replace(/×/g, "*").replace(/÷/g, "/").replace(/\s+/g, "");
+  if (!input || input.length > 100 || !/^[0-9+\-*/().eE]+$/.test(input)) {
+    throw new Error("Invalid expression");
+  }
+
+  let pos = 0;
+
+  const parseExpression = (): number => {
+    let value = parseTerm();
+    while (pos < input.length && (input[pos] === "+" || input[pos] === "-")) {
+      const op = input[pos++];
+      const right = parseTerm();
+      value = op === "+" ? value + right : value - right;
+    }
+    return value;
+  };
+
+  const parseTerm = (): number => {
+    let value = parseFactor();
+    while (pos < input.length && (input[pos] === "*" || input[pos] === "/")) {
+      const op = input[pos++];
+      const right = parseFactor();
+      if (op === "/") {
+        if (right === 0) throw new Error("Division by zero");
+        value /= right;
+      } else {
+        value *= right;
+      }
+    }
+    return value;
+  };
+
+  const parseFactor = (): number => {
+    if (input[pos] === "+") {
+      pos++;
+      return parseFactor();
+    }
+    if (input[pos] === "-") {
+      pos++;
+      return -parseFactor();
+    }
+    if (input[pos] === "(") {
+      pos++;
+      const value = parseExpression();
+      if (input[pos] !== ")") throw new Error("Unclosed parenthesis");
+      pos++;
+      return value;
+    }
+    return parseNumber();
+  };
+
+  const parseNumber = (): number => {
+    const slice = input.slice(pos);
+    const match = slice.match(/^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/);
+    if (!match) throw new Error("Invalid number");
+    pos += match[0].length;
+    const num = Number(match[0]);
+    if (!Number.isFinite(num)) throw new Error("Non-finite number");
+    return num;
+  };
+
+  const result = parseExpression();
+  if (pos !== input.length || !Number.isFinite(result)) {
+    throw new Error("Invalid expression");
+  }
+  return result;
+}
+
 export const CalculatorModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({
   isOpen,
   onClose
@@ -18,10 +91,9 @@ export const CalculatorModal: React.FC<{ isOpen: boolean; onClose: () => void }>
       setDisplay("0");
     } else if (val === "=") {
       try {
-        const sanitized = display.replace(/×/g, "*").replace(/÷/g, "/");
-        const res = eval(sanitized);
+        const res = evaluateSafeMath(display);
         setDisplay(String(res));
-      } catch (err) {
+      } catch {
         setDisplay("Error");
       }
     } else {
@@ -66,8 +138,8 @@ export const CalculatorModal: React.FC<{ isOpen: boolean; onClose: () => void }>
         {/* Buttons Grid */}
         <div className="p-4 grid grid-cols-4 gap-2 bg-[#0e121d]">
           {buttons.flat().map((btn, idx) => {
-            let isOp = ["÷", "×", "-", "+", "="].includes(btn);
-            let isClear = btn === "C";
+            const isOp = ["÷", "×", "-", "+", "="].includes(btn);
+            const isClear = btn === "C";
             return (
               <button
                 key={idx}

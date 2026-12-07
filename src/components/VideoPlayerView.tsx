@@ -54,6 +54,7 @@ import { deobfuscateId, useDRMProtection } from "@/utils/security";
 import { useUserActivity } from "@/context/UserActivityContext";
 import { useAuth } from "@/context/AuthContext";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+import { authFetch } from "@/lib/authFetch";
 import {
   addAIReplyNotification,
   recordPendingQuestion,
@@ -402,7 +403,14 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       }
 
       try {
-        const { data, error } = await supabase
+        // Prefer hardened atomic RPC; fallback to direct upsert only if migration 202612080001 not yet applied
+        const rpcRes = await supabase.rpc("increment_video_view", { p_video_id: currentLesson.id });
+        if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data[0]) {
+          setLikeCount(Number(rpcRes.data[0].likes) || 0);
+          return;
+        }
+
+        const { data } = await supabase
           .from("video_stats")
           .select("likes, views")
           .eq("id", currentLesson.id)
@@ -414,14 +422,15 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
         setLikeCount(currentLikes);
 
-        // Record real view increment
-        await supabase.from("video_stats").upsert({
-          id: currentLesson.id,
-          likes: currentLikes,
-          views: newViews,
-          updated_at: new Date().toISOString(),
-        });
-      } catch (e) {
+        if (rpcRes.error && ["PGRST202", "42883"].includes(rpcRes.error.code || "")) {
+          await supabase.from("video_stats").upsert({
+            id: currentLesson.id,
+            likes: currentLikes,
+            views: newViews,
+            updated_at: new Date().toISOString(),
+          });
+        }
+      } catch {
         setLikeCount(0);
       }
     };
@@ -478,7 +487,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
         if (saved) localItems = JSON.parse(saved);
       } catch {}
 
-      const res = await fetch(`/api/qa?videoId=${encodeURIComponent(vid)}`);
+      const res = await authFetch(`/api/qa?videoId=${encodeURIComponent(vid)}`);
       if (res.ok) {
         const data = await res.json();
         const serverQuestions: QAItem[] = Array.isArray(data.questions) ? data.questions : [];
@@ -513,12 +522,11 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           localStorage.setItem(storageKey, JSON.stringify(mergedList));
         } catch {}
 
-        // Check if client has questions that server is missing (e.g. after Vercel redeploy)
+        // Only superadmins may push local cache recovery items to server
         const serverIds = new Set(serverQuestions.map((q) => q.id));
         const missingOnServer = localItems.filter((lq) => !serverIds.has(lq.id));
-        if (missingOnServer.length > 0) {
-          // Auto-heal: Push missing items to server!
-          fetch("/api/qa", {
+        if (isSuperAdmin && missingOnServer.length > 0) {
+          authFetch("/api/qa", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -532,7 +540,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     } catch (err) {
       console.warn("Failed to fetch public QA:", err);
     }
-  }, [currentLesson.id, currentLesson.youtubeId, currentLesson.driveId]);
+  }, [currentLesson.id, currentLesson.youtubeId, currentLesson.driveId, isSuperAdmin]);
 
   useEffect(() => {
     setModerationError(null);
@@ -562,10 +570,11 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     const vid = currentLesson.id || currentLesson.youtubeId || currentLesson.driveId;
     setIsGeneratingAIAnswer((prev) => ({ ...prev, [targetQuestion.id]: true }));
     try {
-      const res = await fetch("/api/ai-answer", {
+      const res = await authFetch("/api/ai-answer", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          questionId: targetQuestion.id,
           question: targetQuestion.question,
           lessonTitle: currentLesson.titleBm || currentLesson.titleDlp,
           lessonTitleBm: currentLesson.titleBm,
@@ -579,8 +588,8 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       if (res.ok) {
         const data = await res.json();
         if (data.answer) {
-          // Persist the AI reply to public store so all users see it
-          const saveRes = await fetch("/api/qa", {
+          // Persist the server-signed AI reply to public store
+          const saveRes = await authFetch("/api/qa", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -588,11 +597,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               videoId: vid,
               questionId: targetQuestion.id,
               text: data.answer,
-              authorName: "Sir Halim",
-              authorRole: "guru",
-              isVerified: true,
-              isAi: true,
-              authorEmail: "ai@physflix.internal",
+              aiSignature: data.aiSignature,
             }),
           });
 
@@ -649,7 +654,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
     try {
       // 2. Ox Alpha AI Deep Contextual Moderation
-      const modRes = await fetch("/api/moderate-comment", {
+      const modRes = await authFetch("/api/moderate-comment", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: newQuestionText.trim() }),
@@ -685,11 +690,10 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
     const vid = currentLesson.id || currentLesson.youtubeId || currentLesson.driveId;
     const authorName = user?.displayName || (user?.email ? user.email.split("@")[0] : (lang === "bm" ? "Pelajar Fizik SPM" : "Physics Student"));
-    const authorRole = isSuperAdmin ? "guru" : "pelajar";
 
     try {
       // Save question publicly to server
-      const qaRes = await fetch("/api/qa", {
+      const qaRes = await authFetch("/api/qa", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -698,7 +702,6 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           question: newQuestionText.trim(),
           category: newQuestionCategory,
           authorName,
-          authorRole,
         }),
       });
 
@@ -753,7 +756,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     );
 
     try {
-      await fetch("/api/qa", {
+      await authFetch("/api/qa", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -788,7 +791,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
     try {
       // 2. Ox Alpha AI Deep Contextual Moderation
-      const modRes = await fetch("/api/moderate-comment", {
+      const modRes = await authFetch("/api/moderate-comment", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: replyText.trim() }),
@@ -824,10 +827,9 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
     const vid = currentLesson.id || currentLesson.youtubeId || currentLesson.driveId;
     const authorName = user?.displayName || (isSuperAdmin ? "Sir Halim (Guru Fizik)" : (lang === "bm" ? "Pelajar Fizik SPM" : "Physics Student"));
-    const authorRole = isSuperAdmin ? "guru" : "pelajar";
 
     try {
-      const res = await fetch("/api/qa", {
+      const res = await authFetch("/api/qa", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -836,10 +838,6 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           questionId,
           text: replyText.trim(),
           authorName,
-          authorRole,
-          isVerified: isSuperAdmin,
-          authorEmail: user?.email || "",
-          isAi: false,
         }),
       });
 
@@ -876,7 +874,7 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     );
 
     try {
-      await fetch("/api/qa", {
+      await authFetch("/api/qa", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -899,13 +897,12 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     setQaList((prev) => prev.filter((item) => item.id !== id));
 
     try {
-      const res = await fetch("/api/qa", {
+      const res = await authFetch("/api/qa", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           videoId: vid,
           questionId: id,
-          userEmail: user?.email || "",
         }),
       });
 
@@ -941,14 +938,13 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     );
 
     try {
-      const res = await fetch("/api/qa", {
+      const res = await authFetch("/api/qa", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           videoId: vid,
           questionId,
           replyId,
-          userEmail: user?.email || "",
         }),
       });
 
@@ -983,10 +979,20 @@ export const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     
     if (isSupabaseConfigured) {
       try {
-        await supabase.from("video_stats").update({
-          likes: newCount,
-          updated_at: new Date().toISOString(),
-        }).eq("id", currentLesson.id);
+        const rpcRes = await supabase.rpc("toggle_video_like", {
+          p_video_id: currentLesson.id,
+          p_delta: newLikedState ? 1 : -1,
+        });
+        if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data[0]) {
+          setLikeCount(Number(rpcRes.data[0].likes) || newCount);
+          return;
+        }
+        if (rpcRes.error && ["PGRST202", "42883"].includes(rpcRes.error.code || "")) {
+          await supabase.from("video_stats").update({
+            likes: newCount,
+            updated_at: new Date().toISOString(),
+          }).eq("id", currentLesson.id);
+        }
       } catch (e) {
         console.warn("Error updating likes in Supabase", e);
       }

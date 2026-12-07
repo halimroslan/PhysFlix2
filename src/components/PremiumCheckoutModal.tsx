@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { useLanguage } from "@/context/LanguageContext";
+import { authFetch } from "@/lib/authFetch";
 import { motion } from "framer-motion";
 
 interface PremiumCheckoutModalProps {
@@ -66,7 +67,7 @@ export const PremiumCheckoutModal: React.FC<PremiumCheckoutModalProps> = ({
   const { lang } = useLanguage();
   
   const userEmailClean = (user?.email || "").toLowerCase().trim();
-  const isDev = DEV_TEST_EMAILS.includes(userEmailClean);
+  const isDev = Boolean(user?.emailVerified) && DEV_TEST_EMAILS.includes(userEmailClean);
   const priceDisplay = isDev ? "RM 1.99" : "RM 30.00";
   const priceAmount = isDev ? "1.99" : "30";
   
@@ -134,34 +135,35 @@ export const PremiumCheckoutModal: React.FC<PremiumCheckoutModalProps> = ({
       const cleanName = fullName.trim();
       const cleanPhone = phone.trim().replace(/[-\\s]/g, "").replace(/\\D/g, "");
 
-      const res = await fetch("/api/payment/toyyibpay/create-bill", {
+      const res = await authFetch("/api/payment/toyyibpay/create-bill", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          userId: user?.id || user?.uid || "",
-          userEmail: user?.email || "pelajar@physflix.com",
           userName: cleanName,
           userPhone: cleanPhone,
-          isDevTest: isDev,
         }),
       });
 
       const data = await res.json();
-      if (data?.paymentUrl) {
+      if (
+        res.ok &&
+        typeof data?.paymentUrl === "string" &&
+        /^https:\/\/([a-z0-9-]+\.)?toyyibpay\.com\/[A-Za-z0-9_-]+$/.test(data.paymentUrl)
+      ) {
         setProcessingStep(lang === "bm" ? "Membuka halaman perbankan selamat FPX..." : "Redirecting to secure FPX banking page...");
-        // Redirect to ToyyibPay official FPX portal
+        // Redirect to verified ToyyibPay official FPX portal
         window.location.href = data.paymentUrl;
       } else {
         throw new Error(data?.error || "Gagal mencipta pautan bayaran FPX");
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("ToyyibPay Error:", err);
       setIsProcessing(false);
-      alert(err.message || "Ralat menyambung ke ToyyibPay. Sila cuba lagi.");
+      alert(err instanceof Error ? err.message : "Ralat menyambung ke ToyyibPay. Sila cuba lagi.");
     }
   };
 
-  // 2. Developer Instant Unlock Simulation
+  // 2. Developer Instant Unlock Simulation (server-verified JWT + DEV_TEST_EMAILS)
   const handleInstantUnlock = async () => {
     setIsProcessing(true);
     const newRef = `PFX-${Date.now().toString().slice(-6)}`;
@@ -169,10 +171,10 @@ export const PremiumCheckoutModal: React.FC<PremiumCheckoutModalProps> = ({
 
     try {
       setProcessingStep(lang === "bm" ? "Menentusahkan transaksi dan mengaktifkan akses..." : "Verifying transaction and activating access...");
-      await new Promise(r => setTimeout(r, 1200));
 
-      if (unlockPremium) {
-        await unlockPremium();
+      const activated = unlockPremium ? await unlockPremium() : false;
+      if (!activated) {
+        throw new Error("Akses simulasi pembangun gagal disahkan pada pelayan.");
       }
 
       setIsProcessing(false);
@@ -182,9 +184,9 @@ export const PremiumCheckoutModal: React.FC<PremiumCheckoutModalProps> = ({
         if (onSuccess) onSuccess();
         onClose();
       }, 2000);
-    } catch (e) {
+    } catch (e: unknown) {
       setIsProcessing(false);
-      alert("Ralat mengaktifkan akaun. Sila cuba lagi.");
+      alert(e instanceof Error ? e.message : "Ralat mengaktifkan akaun. Sila cuba lagi.");
     }
   };
 

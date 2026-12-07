@@ -1,5 +1,6 @@
 // Notification Store for AI Tutor (Sir Halim) Replies & User Questions
 // Provides persistent storage in localStorage with real-time cross-tab & window event sync
+import { authFetch } from "@/lib/authFetch";
 
 export interface AIReplyNotification {
   id: string;
@@ -193,7 +194,7 @@ export async function syncPendingQuestionsWithServer(): Promise<void> {
 
     for (const [videoId, pendingItems] of videoGroups.entries()) {
       try {
-        const res = await fetch(`/api/qa?videoId=${videoId}`);
+        const res = await authFetch(`/api/qa?videoId=${encodeURIComponent(videoId)}`);
         if (!res.ok) continue;
         const data = await res.json();
         const questions: any[] = data.questions || [];

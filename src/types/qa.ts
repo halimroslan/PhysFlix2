@@ -9,6 +9,7 @@ export interface QAReply {
   authorName: string;
   authorRole: "pelajar" | "guru" | "rakan";
   authorEmail?: string;
+  isSuperadmin?: boolean;
   isAi?: boolean;
   isVerified?: boolean;
   text: string;
@@ -32,7 +33,7 @@ export interface QAItem {
   replies: QAReply[];
 }
 
-export function isSuperadminReply(reply: QAReply | any): boolean {
+export function isSuperadminReply(reply: QAReply | null | undefined): boolean {
   if (!reply) return false;
   if (
     reply.isAi === true ||
@@ -41,6 +42,9 @@ export function isSuperadminReply(reply: QAReply | any): boolean {
     reply.authorEmail === "ai@physflix.internal"
   ) {
     return false;
+  }
+  if (reply.isSuperadmin === true) {
+    return true;
   }
   const email = (reply.authorEmail || "").toLowerCase().trim();
   if (SUPERADMIN_EMAILS.includes(email)) {
@@ -55,14 +59,14 @@ export function isSuperadminReply(reply: QAReply | any): boolean {
   return false;
 }
 
-export function isAiTutorReply(reply: QAReply | any): boolean {
+export function isAiTutorReply(reply: QAReply | null | undefined): boolean {
   if (!reply) return false;
-  return (
+  return Boolean(
     reply.isAi === true ||
     reply.id?.startsWith("reply-ai-") ||
     reply.id === "reply-1788479876660-hzkyo" ||
     reply.authorEmail === "ai@physflix.internal" ||
     reply.authorName?.includes("AI Tutor") ||
-    (reply.authorName === "Sir Halim" && !SUPERADMIN_EMAILS.includes((reply.authorEmail || "").toLowerCase().trim()))
+    (reply.authorName === "Sir Halim" && !reply.isSuperadmin && !SUPERADMIN_EMAILS.includes((reply.authorEmail || "").toLowerCase().trim()))
   );
 }

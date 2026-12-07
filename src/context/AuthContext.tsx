@@ -1,7 +1,8 @@
 "use client";
 
-import React, { createContext, useContext, useState, useEffect } from "react";
+import React, { createContext, useContext, useState, useEffect, useCallback } from "react";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+import { authFetch } from "@/lib/authFetch";
 import { User as SupabaseUser } from "@supabase/supabase-js";
 
 export const SUPERADMIN_EMAILS = [
@@ -19,6 +20,7 @@ export interface AppUser {
   uid: string;
   id: string;
   email?: string;
+  emailVerified?: boolean;
   displayName?: string;
   photoURL?: string;
 }
@@ -28,7 +30,8 @@ interface AuthContextType {
   loading: boolean;
   isSuperAdmin: boolean;
   isPremium: boolean;
-  unlockPremium: () => Promise<void>;
+  unlockPremium: () => Promise<boolean>;
+  refreshPremiumStatus: () => Promise<boolean>;
   // 6-Month Free Trial States & Handlers for Form 5
   isTrialActive: boolean;
   hasTrialStarted: boolean;
@@ -58,7 +61,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [trialExpiresAt, setTrialExpiresAt] = useState<Date | null>(null);
   const [isTrialActive, setIsTrialActive] = useState<boolean>(false);
 
-  const isSuperAdmin = !!user?.email && SUPERADMIN_EMAILS.includes(user.email.toLowerCase().trim());
+  const isSuperAdmin =
+    Boolean(user?.email && user?.emailVerified) &&
+    SUPERADMIN_EMAILS.includes(user!.email!.toLowerCase().trim());
   const isPremium = isSuperAdmin || isPremiumUnlocked;
 
   const hasTrialStarted = !!trialStartedAt;
@@ -70,82 +75,60 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Form 5 Access: SuperAdmin, Paid Premium, OR Active 6-Month Free Trial
   const hasForm5Access = isSuperAdmin || isPremium || isTrialActive;
 
+  // Authoritative check against Supabase profiles (never trusts client localStorage alone)
+  const refreshPremiumStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      if (!isSupabaseConfigured || !user?.id) {
+        setIsPremiumUnlocked(false);
+        return false;
+      }
+
+      const { data } = await supabase
+        .from("profiles")
+        .select("is_premium, premium_expires_at")
+        .eq("id", user.id)
+        .single();
+
+      if (data?.is_premium) {
+        const expiryTime = data.premium_expires_at ? new Date(data.premium_expires_at).getTime() : NaN;
+        const isExpired = !isNaN(expiryTime) && expiryTime <= Date.now();
+
+        if (isExpired) {
+          setIsPremiumUnlocked(false);
+          if (typeof window !== "undefined") {
+            localStorage.removeItem("physflix_user_is_premium");
+            localStorage.removeItem("physflix_premium_expires_at");
+          }
+          try {
+            const rpcRes = await supabase.rpc("expire_own_premium_if_elapsed");
+            if (rpcRes.error && ["PGRST202", "42883"].includes(rpcRes.error.code || "")) {
+              await supabase.from("profiles").update({ is_premium: false }).eq("id", user.id);
+            }
+          } catch (dbSyncErr) {
+            console.warn("Could not mark expired premium in Supabase:", dbSyncErr);
+          }
+          return false;
+        }
+
+        setIsPremiumUnlocked(true);
+        return true;
+      }
+
+      setIsPremiumUnlocked(false);
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("physflix_user_is_premium");
+        localStorage.removeItem("physflix_premium_expires_at");
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [user?.id]);
+
   // Check premium status on mount and when user changes (enforces 1-year auto-expiry)
   useEffect(() => {
-    const checkPremium = async () => {
-      try {
-        const localUnlocked = typeof window !== 'undefined' ? localStorage.getItem("physflix_user_is_premium") : null;
-        const localExpiresAt = typeof window !== 'undefined' ? localStorage.getItem("physflix_premium_expires_at") : null;
-
-        // 1. Check local storage cache with expiration validation
-        if (localUnlocked === "true") {
-          if (localExpiresAt) {
-            const expTime = new Date(localExpiresAt).getTime();
-            if (!isNaN(expTime) && expTime <= Date.now()) {
-              // Expired! Lock locally and clean up cache
-              localStorage.removeItem("physflix_user_is_premium");
-              localStorage.removeItem("physflix_premium_expires_at");
-              setIsPremiumUnlocked(false);
-            } else {
-              // Still valid within 1-year window
-              setIsPremiumUnlocked(true);
-              return;
-            }
-          }
-        }
-
-        // 2. Authoritative check with Supabase database
-        if (isSupabaseConfigured && user?.id) {
-          const { data } = await supabase
-            .from("profiles")
-            .select("is_premium, premium_expires_at")
-            .eq("id", user.id)
-            .single();
-
-          if (data?.is_premium) {
-            const expiryTime = data.premium_expires_at ? new Date(data.premium_expires_at).getTime() : NaN;
-            const isExpired = !isNaN(expiryTime) && expiryTime <= Date.now();
-
-            if (isExpired) {
-              // 1 year has elapsed! Auto-lock account and update Supabase
-              setIsPremiumUnlocked(false);
-              if (typeof window !== 'undefined') {
-                localStorage.removeItem("physflix_user_is_premium");
-                localStorage.removeItem("physflix_premium_expires_at");
-              }
-              try {
-                await supabase
-                  .from("profiles")
-                  .update({ is_premium: false })
-                  .eq("id", user.id);
-              } catch (dbSyncErr) {
-                console.warn("Could not mark expired premium in Supabase:", dbSyncErr);
-              }
-            } else {
-              // Active valid 1-year subscription
-              setIsPremiumUnlocked(true);
-              if (typeof window !== 'undefined') {
-                localStorage.setItem("physflix_user_is_premium", "true");
-                if (data.premium_expires_at) {
-                  localStorage.setItem("physflix_premium_expires_at", data.premium_expires_at);
-                }
-              }
-            }
-          } else {
-            // Not premium in Supabase database
-            setIsPremiumUnlocked(false);
-            if (typeof window !== 'undefined') {
-              localStorage.removeItem("physflix_user_is_premium");
-              localStorage.removeItem("physflix_premium_expires_at");
-            }
-          }
-        }
-      } catch (e) {
-        // silent fallback
-      }
-    };
-    checkPremium();
-  }, [user]);
+    void refreshPremiumStatus();
+  }, [refreshPremiumStatus]);
 
   // Check 6-Month Free Trial status on mount and when user changes
   useEffect(() => {
@@ -305,32 +288,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: true, expiresAt: sixMonthsLater, isNew: true };
   };
 
-  const unlockPremium = async () => {
-    setIsPremiumUnlocked(true);
-    const now = new Date();
-    const oneYearLater = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
-    const expiresAtIso = oneYearLater.toISOString();
-
-    if (typeof window !== 'undefined') {
-      localStorage.setItem("physflix_user_is_premium", "true");
-      localStorage.setItem("physflix_premium_expires_at", expiresAtIso);
-      if (user?.email) {
-        localStorage.setItem("physflix_premium_email", user.email);
-      }
-    }
-    if (isSupabaseConfigured && user?.id) {
-      try {
-        await supabase
-          .from("profiles")
-          .update({
-            is_premium: true,
-            premium_activated_at: now.toISOString(),
-            premium_expires_at: expiresAtIso,
-          })
-          .eq("id", user.id);
-      } catch (e) {
-        console.warn("Could not sync premium to Supabase:", e);
-      }
+  // Developer-only server-verified simulation unlock (never trusts browser writes to profiles.is_premium)
+  const unlockPremium = async (): Promise<boolean> => {
+    if (!isSupabaseConfigured || !user?.id) return false;
+    try {
+      const res = await authFetch("/api/payment/dev-unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (!res.ok) return false;
+      return await refreshPremiumStatus();
+    } catch (e) {
+      console.warn("Could not activate verified developer simulation unlock:", e);
+      return false;
     }
   };
 
@@ -341,6 +311,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       uid: sbUser.id,
       id: sbUser.id,
       email: sbUser.email,
+      emailVerified: Boolean(sbUser.email_confirmed_at),
       displayName:
         sbUser.user_metadata?.full_name ||
         sbUser.user_metadata?.name ||
@@ -355,6 +326,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const initAuth = async () => {
       try {
         if (isSupabaseConfigured) {
+          // Always clear any stale local demo session when real Supabase auth is active.
+          if (typeof window !== "undefined") {
+            localStorage.removeItem("physflix_local_user");
+          }
           const { data: { session } } = await supabase.auth.getSession();
           if (session?.user) {
             const appUser = mapSupabaseUser(session.user);
@@ -368,17 +343,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               last_login: new Date().toISOString(),
             });
           } else {
-            // Check localStorage fallback
-            const localUserStr = localStorage.getItem("physflix_local_user");
-            if (localUserStr) {
-              try { setUser(JSON.parse(localUserStr)); } catch (e) {}
-            }
+            setUser(null);
           }
         } else {
-          // LocalStorage Demo Mode
+          // LocalStorage Demo Mode (only when Supabase is not configured)
           const localUserStr = localStorage.getItem("physflix_local_user");
           if (localUserStr) {
-            try { setUser(JSON.parse(localUserStr)); } catch (e) {}
+            try { setUser(JSON.parse(localUserStr)); } catch {}
           }
         }
       } catch (err) {
@@ -558,6 +529,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isSuperAdmin,
         isPremium,
         unlockPremium,
+        refreshPremiumStatus,
         isTrialActive,
         hasTrialStarted,
         isTrialExpired,

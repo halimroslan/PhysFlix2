@@ -3,6 +3,7 @@
 import { TeacherRequestsCard } from "./TeacherRequestsCard";
 import React, { useEffect, useState } from "react";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+import { authFetch } from "@/lib/authFetch";
 import { useAuth } from "@/context/AuthContext";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from "recharts";
 import { allVideoLessons } from "@/data/physicsData";
@@ -68,7 +69,7 @@ interface AnalyticBoardProps {
 const SUPERADMIN_EMAILS = ["ahalimroslan@gmail.com", "abdulhalimroslan@gmail.com", "g-41192875@moe-dl.edu.my"];
 
 export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaReply }) => {
-  const { user } = useAuth();
+  const { isSuperAdmin } = useAuth();
   const [users, setUsers] = useState<UserData[]>([]);
   const [hasPremiumSchema, setHasPremiumSchema] = useState<boolean>(true);
   const [stats, setStats] = useState<VideoStat[]>([]);
@@ -83,9 +84,6 @@ export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaRepl
   const [qaLoading, setQaLoading] = useState(false);
   const [qaSearch, setQaSearch] = useState("");
   const [qaFilter, setQaFilter] = useState<"semua" | "perlu_guru" | "dibalas_guru" | "sudah_ai" | "t4" | "t5">("semua");
-
-  const userEmail = user?.email?.toLowerCase().trim() || "";
-  const isSuperAdmin = SUPERADMIN_EMAILS.includes(userEmail);
 
   const fetchData = async () => {
     try {
@@ -189,7 +187,7 @@ export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaRepl
   const fetchAiTokens = async () => {
     setAiLoading(true);
     try {
-      const res = await fetch("/api/ai-tokens");
+      const res = await authFetch("/api/ai-tokens");
       if (res.ok) {
         const data = await res.json();
         setAiTokens(data);
@@ -204,7 +202,7 @@ export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaRepl
   const fetchQaQuestions = async () => {
     setQaLoading(true);
     try {
-      const res = await fetch("/api/qa?all=true");
+      const res = await authFetch("/api/qa?all=true");
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.questions)) {
@@ -226,15 +224,18 @@ export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaRepl
     fetchData();
     fetchAiTokens();
     fetchQaQuestions();
-  }, []);
+  }, [isSuperAdmin]);
 
   const handleResetVideoStats = async () => {
     if (!confirm("Adakah anda ingin menetapkan semula (reset) semua kiraan views dan likes ke 0 dalam database? Soalan & jawapan murid TIDAK AKAN dipadam.")) return;
     setIsResetting(true);
     try {
       if (isSupabaseConfigured) {
-        // SAFEGUARD: Only delete view/like stats, NEVER touch qa_% questions!
-        const { error } = await supabase.from("video_stats").delete().not("id", "like", "qa_%");
+        // Prefer hardened RPC; fallback to direct delete only if migration 202612080001 not yet applied
+        let { error } = await supabase.rpc("reset_video_stats");
+        if (error && ["PGRST202", "42883"].includes(error.code || "")) {
+          ({ error } = await supabase.from("video_stats").delete().not("id", "like", "qa_%"));
+        }
         if (error) throw error;
         setStats([]);
         alert("Statistik tontonan video berjaya ditetapkan semula ke 0!");

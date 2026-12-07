@@ -9,6 +9,15 @@ interface MathFormulaProps {
   displayMode?: boolean;
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export const MathFormula: React.FC<MathFormulaProps> = ({
   latex,
   className = "",
@@ -19,10 +28,11 @@ export const MathFormula: React.FC<MathFormulaProps> = ({
       return katex.renderToString(latex, {
         displayMode,
         throwOnError: false,
-        strict: false
+        strict: false,
+        trust: false,
       });
     } catch {
-      return latex;
+      return escapeHtml(latex);
     }
   }, [latex, displayMode]);
 

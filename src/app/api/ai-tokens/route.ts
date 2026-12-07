@@ -1,4 +1,5 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { getVerifiedRequestAuth } from "@/lib/serverAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -36,7 +37,7 @@ async function fetchOpenRouterKeyDetails(key: string | undefined): Promise<KeyIn
     };
   }
 
-  const maskedKey = `${key.slice(0, 12)}...${key.slice(-4)}`;
+  const maskedKey = `...${key.slice(-4)}`;
 
   try {
     const [authRes, credRes] = await Promise.all([
@@ -52,26 +53,26 @@ async function fetchOpenRouterKeyDetails(key: string | undefined): Promise<KeyIn
       }),
     ]);
 
-    let authData: any = null;
-    let credData: any = null;
+    let authData: Record<string, unknown> | null = null;
+    let credData: Record<string, unknown> | null = null;
 
     if (authRes.ok) {
       const parsed = await authRes.json();
-      authData = parsed?.data;
+      authData = parsed?.data ?? null;
     }
     if (credRes.ok) {
       const parsed = await credRes.json();
-      credData = parsed?.data;
+      credData = parsed?.data ?? null;
     }
 
-    const isFreeTier = authData?.is_free_tier ?? true;
-    const totalCredits = credData?.total_credits ?? 0;
-    const totalUsage = authData?.usage ?? credData?.total_usage ?? 0;
-    const dailyUsage = authData?.usage_daily ?? 0;
-    const weeklyUsage = authData?.usage_weekly ?? 0;
-    const monthlyUsage = authData?.usage_monthly ?? 0;
-    const limit = authData?.limit ?? null;
-    const limitRemaining = authData?.limit_remaining ?? null;
+    const isFreeTier = Boolean(authData?.is_free_tier ?? true);
+    const totalCredits = Number(credData?.total_credits ?? 0);
+    const totalUsage = Number(authData?.usage ?? credData?.total_usage ?? 0);
+    const dailyUsage = Number(authData?.usage_daily ?? 0);
+    const weeklyUsage = Number(authData?.usage_weekly ?? 0);
+    const monthlyUsage = Number(authData?.usage_monthly ?? 0);
+    const limit = typeof authData?.limit === "number" ? authData.limit : null;
+    const limitRemaining = typeof authData?.limit_remaining === "number" ? authData.limit_remaining : null;
 
     let status: KeyInfo["status"] = "active";
     if (authRes.status === 401) {
@@ -81,7 +82,7 @@ async function fetchOpenRouterKeyDetails(key: string | undefined): Promise<KeyIn
     }
 
     return {
-      label: authData?.label || maskedKey,
+      label: typeof authData?.label === "string" && authData.label ? authData.label : maskedKey,
       maskedKey,
       isConfigured: true,
       status,
@@ -94,7 +95,7 @@ async function fetchOpenRouterKeyDetails(key: string | undefined): Promise<KeyIn
       limit,
       limitRemaining,
     };
-  } catch (err: any) {
+  } catch {
     return {
       label: "Ralat Sambungan",
       maskedKey,
@@ -108,12 +109,23 @@ async function fetchOpenRouterKeyDetails(key: string | undefined): Promise<KeyIn
       monthlyUsage: 0,
       limit: null,
       limitRemaining: null,
-      error: err.message,
+      error: "Tidak dapat menghubungi pelayan OpenRouter.",
     };
   }
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const auth = await getVerifiedRequestAuth(req);
+  if (!auth) {
+    return NextResponse.json({ error: "Pengesahan akaun diperlukan." }, { status: 401 });
+  }
+  if (!auth.isSuperAdmin) {
+    return NextResponse.json(
+      { error: "Akses ditolak: Hanya Superadmin yang disahkan dibenarkan mengakses telemetri AI." },
+      { status: 403 }
+    );
+  }
+
   try {
     const primaryKey = process.env.OPENROUTER_API_KEY3 || process.env.OPENROUTER_API_KEY;
     const backupKey = process.env.OPENROUTER_BACKUP_API_KEY3 || process.env.OPENROUTER_BACKUP_API_KEY;
@@ -147,10 +159,10 @@ export async function GET() {
       totalUsageUsd: Number((primaryInfo.totalUsage || 0) + (backupInfo.totalUsage || 0)).toFixed(6),
       totalDailyUsd: Number((primaryInfo.dailyUsage || 0) + (backupInfo.dailyUsage || 0)).toFixed(6),
     });
-  } catch (err: any) {
+  } catch (err) {
     console.error("Error in ai-tokens route:", err);
     return NextResponse.json(
-      { error: "Gagal mengambil maklumat status token AI: " + err.message },
+      { error: "Gagal mengambil maklumat status token AI." },
       { status: 500 }
     );
   }

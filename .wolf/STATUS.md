@@ -1,6 +1,6 @@
 # STATUS — PhysFlix SPM
 
-Last updated: 2026-11-29
+Last updated: 2026-12-08
 
 ## ✅ Done
 - Teacher requests from account menu: full name, school name and unique school code with Developer-approved change requests; pending/approved/rejected lifecycle.
@@ -52,3 +52,19 @@ Acceptance:
 ## Hub checkpoint — 2026-11-29
 - PROJECT_FLOW.md dan ROADMAP.md diselaraskan dengan release produksi; checkpoint PhysFlix SPM dihantar ke http://localhost:20130.
 - Next quest: pantau permohonan kod sebenar dan tunggu prompt pembangunan baharu.
+
+## Handoff — 2026-12-08
+- Context loaded and verified; working tree clean at `7e36ead` (`main` synced across `origin`, `physflix2-origin`, `old-origin`).
+
+## Full Security Audit & Production Hardening — 2026-12-08
+- **Production DB Migration Applied:** `202612080001_security_audit_hardening.sql` applied atomically to `yzurojadggyoxyxmmwof` with migration history recorded and PostgREST schema reload notified. Verified via rollback-only live DB role tests and live PostgREST `401/42501` anonymous probes; zero real rows modified (`400` profiles, `400` user_activity, `73` video_stats, `2` teacher_accounts, `1` school_reports).
+  - Closed mass PII exposure on `public.profiles` (SELECT restricted to own row or `is_verified_superadmin()`), locked billing/email columns (`is_premium`, `premium_*`, `email`) via column grants + trigger, added `expire_own_premium_if_elapsed()`.
+  - Locked `public.user_activity` (revoked `anon`/`DELETE`/`TRUNCATE`, 512KB payload cap, server-locked `t5_free_trial` window).
+  - Locked `public.video_stats` (revoked `anon` and direct client writes/deletes, hidden raw `qa_%` rows from non-admins, added controlled RPCs `increment_video_view`, `toggle_video_like`, `reset_video_stats`, `list_qa_video_rows`, `upsert_qa_video_row`, `delete_qa_video_row`).
+  - Hardened `public.handle_new_user()` (`SET search_path = ''`, revoked execute from `PUBLIC`/`anon`/`authenticated`); preserved `is_teacher_approver()` (two designated developers only) and school-report RLS unchanged.
+- **Server, API & Frontend Hardening:** Removed hardcoded ToyyibPay/Firebase secrets; enforced server-side Supabase JWT verification across all API routes (`/api/qa`, `/api/ai-answer`, `/api/moderate-comment`, `/api/ai-tokens`, `/api/payment/toyyibpay/*`, `/api/payment/dev-unlock`); verified ToyyibPay settlements via `getBillTransactions` + HMAC return state; removed `?payment=success` and `physflix_local_user` bypasses; replaced `eval()` in `CalculatorModal` with safe parser; added `trust: false` + HTML escaping in `MathFormula`; added CSP & security headers in `next.config.ts`.
+- **Dependencies & Env:** Upgraded `next` & `eslint-config-next` to `16.5.1`, removed unused `firebase`, `src/lib/firebase.ts`, and `list_users.js` (`npm audit`: **0 vulnerabilities**, down from 29). Provisioned `SUPABASE_SERVICE_ROLE_KEY`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `TOYYIBPAY_*` silently on Vercel Production. Backups saved to `/Users/halimroslan/NEW CIDS SUITES PRO/PhysFlix-SPM-security-audit-20261208/`.
+- **Release & Live Verification:** Commit `4f3755f` pushed to all three remotes (`origin`, `physflix2-origin`, `old-origin`); Vercel production `dpl_34E7r721akTvvqgz1cqaDZB1ANbZ` READY at https://physflix.vercel.app. 10/10 live HTTP security verifications, 6/6 live PostgREST anon checks, PGlite multi-role security/approval suites, school-report checks, `tsc --noEmit`, ESLint, and `next build --webpack` all passed.
+- **Remaining Admin Actions (External Dashboards):**
+  1. Rotate exposed `TOYYIBPAY_SECRET_KEY` in ToyyibPay merchant dashboard and update Vercel Production + `.env.local`.
+  2. Audit/lock or delete legacy Firebase project `ai-studio-applet-webapp-88eca` Firestore rules/data in Firebase Console.

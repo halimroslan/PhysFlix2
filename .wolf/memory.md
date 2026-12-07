@@ -41,3 +41,10 @@ description: chronological action log per session, consolidated weekly
 | 18:35 | School-code change release completed | c92f773, migration 202611280001 | All three GitHub remotes pushed; Vercel dpl_4VNUkMm2i6qqXuNj1ghhSM2fiBED READY | ~3140 Graft tokens saved |
 
 | 12:47 | Saved PhysFlix SPM checkpoint to local Handoff Hub; synchronized flow/roadmap | PROJECT_FLOW.md, ROADMAP.md, STATUS.md | Latest release c92f773 and production migration 202611280001 recorded; standby | docs only |
+
+## 2026-12-08
+
+| Masa | Penerangan | Fail Terlibat | Hasil | Penjimatan |
+|---|---|---|---|---|
+| 07:19 | Handoff protocol executed: verified clean git working tree at `7e36ead` across all three remotes; updated `.wolf/STATUS.md` and `.wolf/memory.md` | `.wolf/STATUS.md`, `.wolf/memory.md` | Context & handoff synchronized; standby for live monitoring | not measured |
+| 07:51 | Full security audit & production hardening: applied DB migration `202612080001` atomically (profiles PII isolation, column/trigger locks, video_stats RPCs, anon/TRUNCATE revokes), hardened all 8 API routes & ToyyibPay verification, removed `eval()` & hardcoded keys, added CSP headers, upgraded Next 16.5.1 & removed legacy Firebase (0 npm audit vulns), provisioned Vercel env vars, pushed `4f3755f` to tri-remote, verified Vercel `dpl_34E7r721akTvvqgz1cqaDZB1ANbZ` + 10/10 live prod HTTP + 6/6 PostgREST checks | `supabase/migrations/202612080001_security_audit_hardening.sql`, `src/lib/serverAuth.ts`, `src/lib/toyyibpay.ts`, `src/lib/authFetch.ts`, `src/app/api/**`, `src/context/AuthContext.tsx`, `src/app/page.tsx`, `next.config.ts`, `package.json`, `scripts/check-security-audit.mjs` | Live prod hardened & verified; remaining external steps: rotate `TOYYIBPAY_SECRET_KEY` in ToyyibPay dashboard & verify legacy Firebase Console | not measured |

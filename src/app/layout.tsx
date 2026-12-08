@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { headers } from "next/headers";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
@@ -31,14 +32,18 @@ export const viewport: Viewport = {
   maximumScale: 1,
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  // Reading x-nonce opts App Router into dynamic per-request CSP nonce injection on Next.js runtime scripts.
+  const nonce = (await headers()).get("x-nonce") || undefined;
+
   return (
     <html
       lang="ms"
+      data-csp-nonce={nonce ? "active" : undefined}
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased dark`}
     >
       <body className="min-h-full flex flex-col bg-[#07090e] text-slate-100">{children}</body>

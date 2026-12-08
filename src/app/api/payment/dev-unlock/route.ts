@@ -1,14 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseAdminClient, getVerifiedRequestAuth } from "@/lib/serverAuth";
+import {
+  getSupabaseAdminClient,
+  getVerifiedRequestAuth,
+  recordSecurityAuditLog,
+} from "@/lib/serverAuth";
 
 /**
  * Strictly developer-only simulation endpoint for instant Premium unlock testing.
- * Enforces verified Supabase JWT + confirmed email + DEV_TEST_EMAILS allowlist on the server.
+ * Enforces verified Supabase JWT + confirmed email + conditional AAL2 MFA + DEV_TEST_EMAILS on the server.
  */
 export async function POST(req: NextRequest) {
   const auth = await getVerifiedRequestAuth(req);
   if (!auth) {
     return NextResponse.json({ error: "Pengesahan diperlukan." }, { status: 401 });
+  }
+
+  if (auth.mfaRequired) {
+    return NextResponse.json(
+      { error: "Pengesahan 2FA (AAL2) diperlukan untuk akaun pentadbir ini.", code: "MFA_REQUIRED" },
+      { status: 403 }
+    );
   }
 
   if (!auth.isDevTest) {
@@ -43,6 +54,15 @@ export async function POST(req: NextRequest) {
     console.error("Dev unlock update error:", error.message);
     return NextResponse.json({ error: "Gagal mengaktifkan akses ujian." }, { status: 500 });
   }
+
+  await recordSecurityAuditLog({
+    actorId: auth.user.id,
+    actorEmail: auth.email,
+    action: "dev_simulation_premium_unlock",
+    targetType: "profiles",
+    targetId: auth.user.id,
+    metadata: { aal: auth.aal },
+  });
 
   return NextResponse.json({
     success: true,

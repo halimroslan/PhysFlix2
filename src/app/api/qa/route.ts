@@ -5,17 +5,16 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { checkQuickAbusive } from "@/utils/moderation";
 import { isSupabaseConfigured } from "@/lib/supabase";
 import defaultQaStore from "@/data/qa_store.json";
-import { getUnifiedVideoIds } from "@/utils/videoResolution";
+import { getUnifiedVideoIds, getCanonicalVideoId } from "@/utils/videoResolution";
 import {
-  checkRateLimit,
+  checkDistributedRateLimit,
   createUserSupabaseClient,
-  escapeLikePattern,
   getSupabaseAdminClient,
   getVerifiedRequestAuth,
   isValidResourceId,
+  recordSecurityAuditLog,
   verifyAiReplySignature,
 } from "@/lib/serverAuth";
-
 import { SUPERADMIN_EMAILS, type QAReply, type QAItem } from "@/types/qa";
 
 const STORE_PATH = path.join(process.cwd(), "src/data/qa_store.json");
@@ -27,10 +26,32 @@ const ALLOWED_CATEGORIES = new Set<QAItem["category"]>([
   "Amali",
 ]);
 
-// In-memory cache
+interface QaQuestionRow {
+  id: string;
+  video_id: string;
+  author_name: string;
+  author_role: "pelajar" | "guru" | "rakan";
+  category: QAItem["category"];
+  question: string;
+  likes: number;
+  created_at: string;
+}
+
+interface QaReplyRow {
+  id: string;
+  question_id: string;
+  author_name: string;
+  author_role: "pelajar" | "guru" | "rakan";
+  is_ai: boolean;
+  is_superadmin: boolean;
+  is_verified: boolean;
+  text: string;
+  likes: number;
+  created_at: string;
+}
+
 let qaStoreCache: Record<string, QAItem[]> | null = null;
 
-// Strip personal email addresses from public Q&A responses while preserving verified superadmin badges.
 function sanitizeReplyForClient(reply: QAReply): QAReply {
   const email = (reply.authorEmail || "").toLowerCase().trim();
   const isAi = Boolean(reply.isAi) || email === "ai@physflix.internal" || reply.id?.startsWith("reply-ai-");
@@ -54,236 +75,168 @@ function sanitizeQAItemForClient(item: QAItem): QAItem {
   return clean;
 }
 
-function mergeStores(
-  primary: Record<string, QAItem[]>,
-  secondary: Record<string, QAItem[]>
-): Record<string, QAItem[]> {
-  const merged: Record<string, QAItem[]> = { ...secondary, ...primary };
-  for (const [vid, items] of Object.entries(secondary)) {
-    if (primary[vid]) {
-      const primaryQuestionIds = new Set(primary[vid].map((q) => q.id));
-      const missingQuestions = items.filter((q) => !primaryQuestionIds.has(q.id));
-
-      const updatedPrimary = primary[vid].map((pq) => {
-        const secQ = items.find((sq) => sq.id === pq.id);
-        if (secQ && Array.isArray(secQ.replies)) {
-          const existingReplyIds = new Set(pq.replies.map((r) => r.id));
-          const missingReplies = secQ.replies.filter((r) => !existingReplyIds.has(r.id));
-          if (missingReplies.length > 0) {
-            return { ...pq, replies: [...pq.replies, ...missingReplies] };
-          }
-        }
-        return pq;
-      });
-
-      merged[vid] = [...updatedPrimary, ...missingQuestions];
-    } else {
-      merged[vid] = items;
-    }
-  }
-  return merged;
+function formatRelativeTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "Terkini";
+  const diffMin = Math.floor((Date.now() - ts) / 60000);
+  if (diffMin < 2) return "Baru sahaja";
+  if (diffMin < 60) return `${diffMin} minit lalu`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} jam lalu`;
+  return new Date(ts).toLocaleDateString("ms-MY");
 }
 
-function parseSupabaseQaRows(rows: Array<{ id: string }>, normalizeVideoId?: string): QAItem[] {
-  const items: QAItem[] = [];
-  const seenIds = new Set<string>();
-
-  for (const row of rows) {
-    try {
-      const parts = row.id.split(":");
-      if (parts.length >= 4) {
-        const firstColon = row.id.indexOf(":");
-        const secondColon = row.id.indexOf(":", firstColon + 1);
-        const thirdColon = row.id.indexOf(":", secondColon + 1);
-        if (thirdColon !== -1) {
-          const jsonStr = row.id.substring(thirdColon + 1);
-          const parsed = JSON.parse(jsonStr) as QAItem;
-          if (parsed && parsed.id && !seenIds.has(parsed.id)) {
-            seenIds.add(parsed.id);
-            if (normalizeVideoId) {
-              parsed.videoId = normalizeVideoId;
-            }
-            items.push(sanitizeQAItemForClient(parsed));
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("Error parsing Supabase QA row:", err);
-    }
+function mapRelationalRowsToItems(
+  questions: QaQuestionRow[],
+  replies: QaReplyRow[],
+  normalizeVideoId?: string
+): QAItem[] {
+  const repliesByQ = new Map<string, QAReply[]>();
+  for (const r of replies) {
+    const list = repliesByQ.get(r.question_id) || [];
+    list.push({
+      id: r.id,
+      authorName: r.author_name,
+      authorRole: r.author_role,
+      isAi: Boolean(r.is_ai),
+      isSuperadmin: Boolean(r.is_superadmin),
+      isVerified: Boolean(r.is_verified),
+      text: r.text,
+      timestamp: formatRelativeTime(r.created_at),
+      createdAt: Date.parse(r.created_at) || Date.now(),
+      likes: Number(r.likes) || 0,
+    });
+    repliesByQ.set(r.question_id, list);
   }
 
-  items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-  return items;
+  return questions.map((q) => ({
+    id: q.id,
+    videoId: normalizeVideoId || q.video_id,
+    authorName: q.author_name,
+    authorRole: q.author_role,
+    timestamp: formatRelativeTime(q.created_at),
+    createdAt: Date.parse(q.created_at) || Date.now(),
+    category: ALLOWED_CATEGORIES.has(q.category) ? q.category : "Konsep",
+    question: q.question,
+    likes: Number(q.likes) || 0,
+    replies: repliesByQ.get(q.id) || [],
+  }));
 }
 
-async function fetchSupabaseQuestions(dbClient: SupabaseClient, videoId: string): Promise<QAItem[]> {
-  if (!isSupabaseConfigured) return [];
+async function fetchRelationalQuestions(
+  dbClient: SupabaseClient,
+  videoId?: string
+): Promise<QAItem[] | null> {
+  if (!isSupabaseConfigured) return null;
   try {
-    const vids = getUnifiedVideoIds(videoId).filter((v) => isValidResourceId(v));
-    const allRows: Array<{ id: string }> = [];
+    let qQuery = dbClient
+      .from("qa_questions")
+      .select("id, video_id, author_name, author_role, category, question, likes, created_at")
+      .order("created_at", { ascending: false })
+      .limit(500);
 
-    for (const v of vids) {
-      // Prefer hardened RPC when migration 202612080001 is active
-      const rpcRes = await dbClient.rpc("list_qa_video_rows", { p_video_id: v });
-      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
-        allRows.push(...(rpcRes.data as Array<{ id: string }>));
-        continue;
-      }
-
-      // Graceful fallback for pre-migration production schema or service_role client
-      const escaped = escapeLikePattern(v);
-      const { data, error } = await dbClient
-        .from("video_stats")
-        .select("id")
-        .like("id", `qa_q:${escaped}:%`);
-
-      if (!error && data) {
-        allRows.push(...(data as Array<{ id: string }>));
-      }
+    if (videoId) {
+      const vids = getUnifiedVideoIds(videoId).filter((v) => isValidResourceId(v));
+      if (vids.length === 0) return [];
+      qQuery = qQuery.in("video_id", vids);
     }
 
-    return parseSupabaseQaRows(allRows, videoId);
-  } catch (err) {
-    console.warn("Supabase fetch exception:", err);
-    return [];
+    const { data: qRows, error: qErr } = await qQuery;
+    if (qErr) return null; // Table not migrated yet -> allow clean fallback
+    const typedQuestions = (qRows || []) as QaQuestionRow[];
+    if (typedQuestions.length === 0) return [];
+
+    const qIds = typedQuestions.map((q) => q.id);
+    const { data: rRows, error: rErr } = await dbClient
+      .from("qa_replies")
+      .select("id, question_id, author_name, author_role, is_ai, is_superadmin, is_verified, text, likes, created_at")
+      .in("question_id", qIds)
+      .order("created_at", { ascending: true });
+
+    if (rErr) return null;
+    return mapRelationalRowsToItems(typedQuestions, (rRows || []) as QaReplyRow[], videoId);
+  } catch {
+    return null;
   }
 }
 
-async function fetchAllSupabaseQuestions(dbClient: SupabaseClient): Promise<QAItem[]> {
-  if (!isSupabaseConfigured) return [];
-  try {
-    const rpcRes = await dbClient.rpc("list_qa_video_rows", { p_video_id: null });
-    if (!rpcRes.error && Array.isArray(rpcRes.data)) {
-      return parseSupabaseQaRows(rpcRes.data as Array<{ id: string }>);
-    }
-
-    const { data, error } = await dbClient
-      .from("video_stats")
-      .select("id")
-      .like("id", "qa_q:%");
-
-    if (error || !data) {
-      console.warn("Supabase fetch all warning:", error?.message);
-      return [];
-    }
-
-    return parseSupabaseQaRows(data as Array<{ id: string }>);
-  } catch (err) {
-    console.warn("Supabase fetch all exception:", err);
-    return [];
-  }
-}
-
-async function persistQuestionToSupabase(dbClient: SupabaseClient, videoId: string, item: QAItem): Promise<void> {
-  if (!isSupabaseConfigured) return;
-  if (!isValidResourceId(item.id)) return;
-
-  try {
-    const unifiedIds = getUnifiedVideoIds(videoId).filter((v) => isValidResourceId(v));
-    const cleanItem = sanitizeQAItemForClient(item);
-
-    for (const vid of unifiedIds) {
-      const targetItem = { ...cleanItem, videoId: vid };
-
-      // Prefer hardened RPC when migration 202612080001 is active
-      const rpcRes = await dbClient.rpc("upsert_qa_video_row", {
-        p_video_id: vid,
-        p_question_id: cleanItem.id,
-        p_payload: targetItem,
-        p_likes: cleanItem.likes || 0,
-      });
-      if (!rpcRes.error) continue;
-
-      // Fallback for service_role or pre-migration schema (with escaped LIKE wildcards)
-      const escapedVid = escapeLikePattern(vid);
-      const escapedQid = escapeLikePattern(cleanItem.id);
-      await dbClient
-        .from("video_stats")
-        .delete()
-        .like("id", `qa_q:${escapedVid}:${escapedQid}:%`);
-
-      const rowId = `qa_q:${vid}:${cleanItem.id}:` + JSON.stringify(targetItem);
-      await dbClient.from("video_stats").upsert({
-        id: rowId,
-        likes: cleanItem.likes || 0,
-        views: 0,
-        updated_at: new Date().toISOString(),
-      });
-    }
-  } catch (err) {
-    console.warn("Failed to persist question to Supabase:", err);
-  }
-}
-
-async function deleteQuestionFromSupabase(dbClient: SupabaseClient, videoId: string, questionId: string): Promise<void> {
-  if (!isSupabaseConfigured) return;
-  if (!isValidResourceId(questionId)) return;
-
-  try {
-    const unifiedIds = getUnifiedVideoIds(videoId).filter((v) => isValidResourceId(v));
-    for (const vid of unifiedIds) {
-      // Prefer hardened RPC when migration 202612080001 is active
-      const rpcRes = await dbClient.rpc("delete_qa_video_row", {
-        p_video_id: vid,
-        p_question_id: questionId,
-      });
-      if (!rpcRes.error) continue;
-
-      // Fallback for service_role or pre-migration schema (strictly escaped LIKE wildcards)
-      const escapedVid = escapeLikePattern(vid);
-      const escapedQid = escapeLikePattern(questionId);
-      await dbClient
-        .from("video_stats")
-        .delete()
-        .like("id", `qa_q:${escapedVid}:${escapedQid}:%`);
-    }
-  } catch (err) {
-    console.warn("Failed to delete question from Supabase:", err);
-  }
-}
-
-function loadStore(): Record<string, QAItem[]> {
+function loadBundledBaseline(): Record<string, QAItem[]> {
   if (qaStoreCache) return qaStoreCache;
   let primaryStore: Record<string, QAItem[]> = {};
-
   try {
     primaryStore = JSON.parse(JSON.stringify(defaultQaStore)) || {};
   } catch {
     primaryStore = {};
   }
-
   try {
     if (fs.existsSync(STORE_PATH)) {
       const data = fs.readFileSync(STORE_PATH, "utf-8");
       const diskStore = JSON.parse(data) || {};
-      primaryStore = mergeStores(primaryStore, diskStore);
+      primaryStore = { ...primaryStore, ...diskStore };
     }
-  } catch (err) {
-    console.warn("Failed to read qa_store.json, using bundled store:", err);
+  } catch {
+    // Expected in serverless runtimes
   }
-
   qaStoreCache = primaryStore;
   return qaStoreCache;
 }
 
-function saveStore(store: Record<string, QAItem[]>) {
-  qaStoreCache = store;
-  try {
-    const dir = path.dirname(STORE_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+function mergeQuestionLists(baseline: QAItem[], cloud: QAItem[]): QAItem[] {
+  const merged = new Map<string, QAItem>();
+  for (const q of baseline) merged.set(q.id, sanitizeQAItemForClient(q));
+  for (const cq of cloud) {
+    const existing = merged.get(cq.id);
+    if (existing) {
+      const replyMap = new Map<string, QAReply>();
+      (existing.replies || []).forEach((r) => replyMap.set(r.id, r));
+      (cq.replies || []).forEach((r) => replyMap.set(r.id, r));
+      merged.set(cq.id, {
+        ...existing,
+        ...cq,
+        replies: Array.from(replyMap.values()),
+      });
+    } else {
+      merged.set(cq.id, sanitizeQAItemForClient(cq));
     }
-    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), "utf-8");
-  } catch {
-    // Expected in read-only serverless runtimes (Vercel)
   }
+  const items = Array.from(merged.values());
+  items.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return items;
 }
 
-function getDbClientForRequest(token: string): SupabaseClient {
-  return getSupabaseAdminClient() || createUserSupabaseClient(token);
+function getLocalBaselineForVideo(videoId?: string): QAItem[] {
+  const store = loadBundledBaseline();
+  const raw: QAItem[] = [];
+
+  if (videoId) {
+    for (const vid of getUnifiedVideoIds(videoId)) {
+      if (Array.isArray(store[vid])) raw.push(...store[vid]);
+    }
+  } else {
+    for (const items of Object.values(store)) {
+      if (Array.isArray(items)) raw.push(...items);
+    }
+  }
+
+  const seen = new Set<string>();
+  return raw
+    .filter((item) => {
+      if (!item?.id || seen.has(item.id)) return false;
+      seen.add(item.id);
+      return (
+        !item.id.startsWith("qa-gen-") &&
+        !item.id.startsWith("qa-1-") &&
+        !item.id.startsWith("qa-2-") &&
+        !item.id.startsWith("qa-3-") &&
+        !item.id.startsWith("qa-4-") &&
+        !item.id.startsWith("qa-5-") &&
+        !checkQuickAbusive(item.question).isAbusive
+      );
+    })
+    .map(sanitizeQAItemForClient);
 }
 
-// GET: Fetch questions for a video (authenticated) or all questions (verified superadmin only)
+// GET: Fetch questions for a video (authenticated) or all questions (verified superadmin + AAL2 if enrolled)
 export async function GET(req: NextRequest) {
   try {
     const auth = await getVerifiedRequestAuth(req);
@@ -294,9 +247,12 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const videoId = searchParams.get("videoId");
     const isAll = searchParams.get("all") === "true";
-    const dbClient = getDbClientForRequest(auth.token);
+    const dbClient = getSupabaseAdminClient() || createUserSupabaseClient(auth.token);
 
     if (isAll) {
+      if (auth.mfaRequired) {
+        return NextResponse.json({ error: "Pengesahan 2FA (AAL2) diperlukan.", code: "MFA_REQUIRED" }, { status: 403 });
+      }
       if (!auth.isSuperAdmin) {
         return NextResponse.json(
           { error: "Akses ditolak: Hanya Superadmin dibenarkan memuatkan semua soalan." },
@@ -304,52 +260,9 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      const store = loadStore();
-      const localAll: QAItem[] = [];
-      const seenLocal = new Set<string>();
-
-      for (const items of Object.values(store)) {
-        if (!Array.isArray(items)) continue;
-        for (const item of items) {
-          if (
-            item.id &&
-            !seenLocal.has(item.id) &&
-            !item.id.startsWith("qa-gen-") &&
-            !item.id.startsWith("qa-1-") &&
-            !item.id.startsWith("qa-2-") &&
-            !item.id.startsWith("qa-3-") &&
-            !item.id.startsWith("qa-4-") &&
-            !item.id.startsWith("qa-5-") &&
-            !checkQuickAbusive(item.question).isAbusive
-          ) {
-            seenLocal.add(item.id);
-            localAll.push(sanitizeQAItemForClient(item));
-          }
-        }
-      }
-
-      const cloudAll = await fetchAllSupabaseQuestions(dbClient);
-      const mergedMap = new Map<string, QAItem>();
-      for (const q of localAll) mergedMap.set(q.id, q);
-      for (const cq of cloudAll) {
-        const existing = mergedMap.get(cq.id);
-        if (existing) {
-          const replyMap = new Map<string, QAReply>();
-          (existing.replies || []).forEach((r) => replyMap.set(r.id, r));
-          (cq.replies || []).forEach((r) => replyMap.set(r.id, r));
-          mergedMap.set(cq.id, {
-            ...existing,
-            ...cq,
-            replies: Array.from(replyMap.values()),
-          });
-        } else {
-          mergedMap.set(cq.id, cq);
-        }
-      }
-
-      const allQuestions = Array.from(mergedMap.values()).map(sanitizeQAItemForClient);
-      allQuestions.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-
+      const baseline = getLocalBaselineForVideo();
+      const cloud = (await fetchRelationalQuestions(dbClient)) || [];
+      const allQuestions = mergeQuestionLists(baseline, cloud);
       return NextResponse.json({ questions: allQuestions, total: allQuestions.length });
     }
 
@@ -357,66 +270,17 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ error: "videoId yang sah diperlukan." }, { status: 400 });
     }
 
-    const store = loadStore();
-    const unifiedIds = getUnifiedVideoIds(videoId);
-    const rawLocal: QAItem[] = [];
-    for (const vid of unifiedIds) {
-      if (Array.isArray(store[vid])) {
-        rawLocal.push(...store[vid]);
-      }
-    }
-
-    const seenLocalIds = new Set<string>();
-    const localBaseline = rawLocal
-      .filter((item) => {
-        if (!item.id || seenLocalIds.has(item.id)) return false;
-        seenLocalIds.add(item.id);
-        return (
-          !item.id.startsWith("qa-gen-") &&
-          !item.id.startsWith("qa-1-") &&
-          !item.id.startsWith("qa-2-") &&
-          !item.id.startsWith("qa-3-") &&
-          !item.id.startsWith("qa-4-") &&
-          !item.id.startsWith("qa-5-") &&
-          !checkQuickAbusive(item.question).isAbusive
-        );
-      })
-      .map(sanitizeQAItemForClient);
-
-    const cloudQuestions = await fetchSupabaseQuestions(dbClient, videoId);
-    const mergedMap = new Map<string, QAItem>();
-    for (const q of localBaseline) mergedMap.set(q.id, q);
-    for (const cq of cloudQuestions) {
-      const existing = mergedMap.get(cq.id);
-      if (existing) {
-        const replyMap = new Map<string, QAReply>();
-        (existing.replies || []).forEach((r) => replyMap.set(r.id, r));
-        (cq.replies || []).forEach((r) => replyMap.set(r.id, r));
-        mergedMap.set(cq.id, {
-          ...existing,
-          ...cq,
-          replies: Array.from(replyMap.values()),
-        });
-      } else {
-        mergedMap.set(cq.id, cq);
-      }
-    }
-
-    const cleanItems = Array.from(mergedMap.values()).map(sanitizeQAItemForClient);
-    cleanItems.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-
-    for (const vid of unifiedIds) {
-      store[vid] = cleanItems;
-    }
-
-    return NextResponse.json({ questions: cleanItems });
+    const baseline = getLocalBaselineForVideo(videoId);
+    const cloud = (await fetchRelationalQuestions(dbClient, videoId)) || [];
+    const merged = mergeQuestionLists(baseline, cloud);
+    return NextResponse.json({ questions: merged });
   } catch (err) {
     console.error("Error in GET /api/qa:", err);
     return NextResponse.json({ questions: [] }, { status: 200 });
   }
 }
 
-// POST: Add question, add reply, like, or sanitized local sync (strictly authenticated)
+// POST: Add question, add reply, like (strictly authenticated + distributed rate limited + relational tables)
 export async function POST(req: NextRequest) {
   try {
     const auth = await getVerifiedRequestAuth(req);
@@ -424,7 +288,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Pengesahan akaun diperlukan." }, { status: 401 });
     }
 
-    const limit = checkRateLimit(`qa-post:${auth.user.id}`, 40, 10 * 60 * 1000);
+    const limit = await checkDistributedRateLimit(`qa-post:${auth.user.id}`, 40, 10 * 60 * 1000);
     if (!limit.allowed) {
       return NextResponse.json(
         { error: "Terlalu banyak aktiviti Q&A. Sila tunggu sebentar." },
@@ -439,22 +303,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "videoId yang sah diperlukan." }, { status: 400 });
     }
 
-    const dbClient = getDbClientForRequest(auth.token);
-    const store = loadStore();
-    const unifiedIds = getUnifiedVideoIds(videoId);
-    for (const vid of unifiedIds) {
-      if (!store[vid]) store[vid] = [];
-    }
-
-    const verifiedDisplayName =
-      String(
-        auth.user.user_metadata?.full_name ||
-          auth.user.user_metadata?.name ||
-          auth.email.split("@")[0] ||
-          "Pelajar"
-      )
-        .trim()
-        .slice(0, 100);
+    const adminClient = getSupabaseAdminClient();
+    const dbClient = adminClient || createUserSupabaseClient(auth.token);
+    const canonicalVideoId = getCanonicalVideoId(videoId);
+    const verifiedDisplayName = String(
+      auth.user.user_metadata?.full_name ||
+        auth.user.user_metadata?.name ||
+        auth.email.split("@")[0] ||
+        "Pelajar"
+    )
+      .trim()
+      .slice(0, 100);
 
     if (action === "add_question") {
       const { question, authorName, category } = body;
@@ -466,24 +325,21 @@ export async function POST(req: NextRequest) {
       const quickCheck = checkQuickAbusive(cleanQuestion);
       if (quickCheck.isAbusive && !auth.isSuperAdmin) {
         return NextResponse.json(
-          {
-            error: "Komen mengandungi unsur yang tidak sopan atau tidak relevan.",
-            isAbusive: true,
-          },
+          { error: "Komen mengandungi unsur yang tidak sopan atau tidak relevan.", isAbusive: true },
           { status: 400 }
         );
       }
 
-      const safeCategory: QAItem["category"] = ALLOWED_CATEGORIES.has(category)
-        ? category
-        : "Konsep";
+      const safeCategory: QAItem["category"] = ALLOWED_CATEGORIES.has(category) ? category : "Konsep";
       const safeAuthorName =
         typeof authorName === "string" && authorName.trim()
           ? authorName.trim().slice(0, 100)
           : verifiedDisplayName;
 
+      const newId = `qa-real-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const nowIso = new Date().toISOString();
       const newItem: QAItem = {
-        id: `qa-real-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        id: newId,
         videoId,
         authorName: safeAuthorName,
         authorRole: auth.isSuperAdmin ? "guru" : "pelajar",
@@ -495,19 +351,29 @@ export async function POST(req: NextRequest) {
         replies: [],
       };
 
-      for (const vid of unifiedIds) {
-        if (!store[vid]) store[vid] = [];
-        store[vid].unshift({ ...newItem, videoId: vid });
+      if (adminClient) {
+        const { error } = await adminClient.from("qa_questions").insert({
+          id: newId,
+          video_id: isValidResourceId(canonicalVideoId) ? canonicalVideoId : videoId,
+          author_id: auth.user.id,
+          author_name: safeAuthorName,
+          author_role: newItem.authorRole,
+          category: safeCategory,
+          question: cleanQuestion,
+          likes: 0,
+          created_at: nowIso,
+        });
+        if (error) {
+          console.error("Failed inserting qa_questions:", error.message);
+          return NextResponse.json({ error: "Gagal menyimpan soalan." }, { status: 500 });
+        }
       }
-      saveStore(store);
 
-      await persistQuestionToSupabase(dbClient, videoId, newItem);
-
-      return NextResponse.json({
-        success: true,
-        item: sanitizeQAItemForClient(newItem),
-        questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-      });
+      const merged = mergeQuestionLists(
+        getLocalBaselineForVideo(videoId),
+        (await fetchRelationalQuestions(dbClient, videoId)) || [newItem]
+      );
+      return NextResponse.json({ success: true, item: newItem, questions: merged });
     }
 
     if (action === "add_reply") {
@@ -517,26 +383,24 @@ export async function POST(req: NextRequest) {
       }
 
       const cleanText = text.trim().slice(0, 3000);
-
-      // AI reply status is ONLY granted when cryptographically signed by /api/ai-answer!
       const isVerifiedAi = verifyAiReplySignature(questionId, cleanText, aiSignature);
 
-      // Profanity filter can ONLY be bypassed by verified SuperAdmin or verified server-signed AI reply.
       const quickCheck = checkQuickAbusive(cleanText);
       if (quickCheck.isAbusive && !auth.isSuperAdmin && !isVerifiedAi) {
         return NextResponse.json(
-          {
-            error: "Balasan mengandungi unsur yang tidak sopan.",
-            isAbusive: true,
-          },
+          { error: "Balasan mengandungi unsur yang tidak sopan.", isAbusive: true },
           { status: 400 }
         );
       }
 
-      // Derive role and verification badges strictly from verified server auth / AI signature.
+      const nowIso = new Date().toISOString();
+      const replyId = isVerifiedAi
+        ? `reply-ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+        : `reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
       const newReply: QAReply = isVerifiedAi
         ? {
-            id: `reply-ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            id: replyId,
             authorName: "Sir Halim",
             authorRole: "guru",
             isAi: true,
@@ -548,7 +412,7 @@ export async function POST(req: NextRequest) {
             likes: 0,
           }
         : {
-            id: `reply-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            id: replyId,
             authorName: auth.isSuperAdmin
               ? (typeof authorName === "string" && authorName.trim() ? authorName.trim().slice(0, 100) : "Abdul Halim Roslan")
               : verifiedDisplayName,
@@ -562,74 +426,55 @@ export async function POST(req: NextRequest) {
             likes: 0,
           };
 
-      let targetQuestion: QAItem | null = null;
-      let hostKey: string = videoId;
+      if (adminClient) {
+        // Ensure parent question exists in qa_questions (supports replying to seeded baseline questions too)
+        const { data: existingQ } = await adminClient
+          .from("qa_questions")
+          .select("id")
+          .eq("id", questionId)
+          .maybeSingle();
 
-      for (const vid of unifiedIds) {
-        if (store[vid]) {
-          const found = store[vid].find((q) => q.id === questionId);
-          if (found) {
-            targetQuestion = found;
-            hostKey = vid;
-            break;
+        if (!existingQ) {
+          const baselineMatch = getLocalBaselineForVideo(videoId).find((q) => q.id === questionId);
+          if (!baselineMatch) {
+            return NextResponse.json({ error: "Soalan tidak ditemui." }, { status: 404 });
           }
+          await adminClient.from("qa_questions").upsert({
+            id: baselineMatch.id,
+            video_id: isValidResourceId(canonicalVideoId) ? canonicalVideoId : videoId,
+            author_name: baselineMatch.authorName.slice(0, 120),
+            author_role: baselineMatch.authorRole,
+            category: ALLOWED_CATEGORIES.has(baselineMatch.category) ? baselineMatch.category : "Konsep",
+            question: baselineMatch.question.slice(0, 2500),
+            likes: baselineMatch.likes || 0,
+            created_at: new Date(baselineMatch.createdAt || Date.now()).toISOString(),
+          });
+        }
+
+        const { error: repErr } = await adminClient.from("qa_replies").insert({
+          id: replyId,
+          question_id: questionId,
+          author_id: isVerifiedAi ? null : auth.user.id,
+          author_name: newReply.authorName,
+          author_role: newReply.authorRole,
+          is_ai: Boolean(newReply.isAi),
+          is_superadmin: Boolean(newReply.isSuperadmin),
+          is_verified: Boolean(newReply.isVerified),
+          text: cleanText,
+          likes: 0,
+          created_at: nowIso,
+        });
+        if (repErr) {
+          console.error("Failed inserting qa_replies:", repErr.message);
+          return NextResponse.json({ error: "Gagal menyimpan balasan." }, { status: 500 });
         }
       }
 
-      if (!targetQuestion) {
-        for (const [vid, list] of Object.entries(store)) {
-          if (Array.isArray(list)) {
-            const found = list.find((q) => q.id === questionId);
-            if (found) {
-              targetQuestion = found;
-              hostKey = vid;
-              break;
-            }
-          }
-        }
-      }
-
-      if (!targetQuestion && isSupabaseConfigured) {
-        const cloudItems = await fetchSupabaseQuestions(dbClient, videoId);
-        const found = cloudItems.find((q) => q.id === questionId);
-        if (found) {
-          targetQuestion = found;
-          hostKey = found.videoId || videoId;
-        }
-      }
-
-      if (!targetQuestion) {
-        return NextResponse.json({ error: "Soalan tidak ditemui." }, { status: 404 });
-      }
-
-      const updatedQuestion: QAItem = {
-        ...targetQuestion,
-        replies: [...(targetQuestion.replies || []), newReply],
-      };
-
-      for (const vid of unifiedIds) {
-        if (!store[vid]) store[vid] = [];
-        const idx = store[vid].findIndex((q) => q.id === questionId);
-        if (idx !== -1) {
-          store[vid][idx] = { ...updatedQuestion, videoId: vid };
-        } else {
-          store[vid].unshift({ ...updatedQuestion, videoId: vid });
-        }
-      }
-      if (hostKey && !unifiedIds.includes(hostKey)) {
-        if (!store[hostKey]) store[hostKey] = [];
-        const idx = store[hostKey].findIndex((q) => q.id === questionId);
-        if (idx !== -1) store[hostKey][idx] = { ...updatedQuestion, videoId: hostKey };
-      }
-
-      saveStore(store);
-      await persistQuestionToSupabase(dbClient, videoId, updatedQuestion);
-
-      return NextResponse.json({
-        success: true,
-        reply: sanitizeReplyForClient(newReply),
-        questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-      });
+      const merged = mergeQuestionLists(
+        getLocalBaselineForVideo(videoId),
+        (await fetchRelationalQuestions(dbClient, videoId)) || []
+      );
+      return NextResponse.json({ success: true, reply: newReply, questions: merged });
     }
 
     if (action === "like_question") {
@@ -637,38 +482,20 @@ export async function POST(req: NextRequest) {
       if (!isValidResourceId(questionId)) {
         return NextResponse.json({ error: "questionId tidak sah." }, { status: 400 });
       }
-
-      let targetQuestion: QAItem | null = null;
-      for (const vid of unifiedIds) {
-        if (store[vid]) {
-          const found = store[vid].find((q) => q.id === questionId);
-          if (found) {
-            targetQuestion = found;
-            break;
-          }
+      if (adminClient) {
+        const { data: q } = await adminClient.from("qa_questions").select("likes").eq("id", questionId).maybeSingle();
+        if (q) {
+          await adminClient
+            .from("qa_questions")
+            .update({ likes: (Number(q.likes) || 0) + 1 })
+            .eq("id", questionId);
         }
       }
-
-      if (!targetQuestion && isSupabaseConfigured) {
-        const cloudItems = await fetchSupabaseQuestions(dbClient, videoId);
-        targetQuestion = cloudItems.find((q) => q.id === questionId) || null;
-      }
-
-      if (targetQuestion) {
-        const updatedQuestion: QAItem = { ...targetQuestion, likes: (targetQuestion.likes || 0) + 1 };
-        for (const vid of unifiedIds) {
-          if (store[vid]) {
-            store[vid] = store[vid].map((q) => (q.id === questionId ? { ...updatedQuestion, videoId: vid } : q));
-          }
-        }
-        saveStore(store);
-        await persistQuestionToSupabase(dbClient, videoId, updatedQuestion);
-      }
-
-      return NextResponse.json({
-        success: true,
-        questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-      });
+      const merged = mergeQuestionLists(
+        getLocalBaselineForVideo(videoId),
+        (await fetchRelationalQuestions(dbClient, videoId)) || []
+      );
+      return NextResponse.json({ success: true, questions: merged });
     }
 
     if (action === "like_reply") {
@@ -676,80 +503,34 @@ export async function POST(req: NextRequest) {
       if (!isValidResourceId(questionId) || !isValidResourceId(replyId)) {
         return NextResponse.json({ error: "Parameter suka tidak sah." }, { status: 400 });
       }
-
-      let targetQuestion: QAItem | null = null;
-      for (const vid of unifiedIds) {
-        if (store[vid]) {
-          const found = store[vid].find((q) => q.id === questionId);
-          if (found) {
-            targetQuestion = found;
-            break;
-          }
+      if (adminClient) {
+        const { data: r } = await adminClient
+          .from("qa_replies")
+          .select("likes")
+          .eq("id", replyId)
+          .eq("question_id", questionId)
+          .maybeSingle();
+        if (r) {
+          await adminClient
+            .from("qa_replies")
+            .update({ likes: (Number(r.likes) || 0) + 1 })
+            .eq("id", replyId);
         }
       }
-
-      if (!targetQuestion && isSupabaseConfigured) {
-        const cloudItems = await fetchSupabaseQuestions(dbClient, videoId);
-        targetQuestion = cloudItems.find((q) => q.id === questionId) || null;
-      }
-
-      if (targetQuestion) {
-        const updatedQuestion: QAItem = {
-          ...targetQuestion,
-          replies: (targetQuestion.replies || []).map((r) =>
-            r.id === replyId ? { ...r, likes: (r.likes || 0) + 1 } : r
-          ),
-        };
-        for (const vid of unifiedIds) {
-          if (store[vid]) {
-            store[vid] = store[vid].map((q) => (q.id === questionId ? { ...updatedQuestion, videoId: vid } : q));
-          }
-        }
-        saveStore(store);
-        await persistQuestionToSupabase(dbClient, videoId, updatedQuestion);
-      }
-
-      return NextResponse.json({
-        success: true,
-        questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-      });
+      const merged = mergeQuestionLists(
+        getLocalBaselineForVideo(videoId),
+        (await fetchRelationalQuestions(dbClient, videoId)) || []
+      );
+      return NextResponse.json({ success: true, questions: merged });
     }
 
     if (action === "sync_local_items") {
-      // Restricted strictly to verified SuperAdmins to prevent unmoderated/forged bulk injection from localStorage.
-      if (!auth.isSuperAdmin) {
-        return NextResponse.json({
-          success: true,
-          questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-        });
-      }
-
-      const { items } = body;
-      if (Array.isArray(items) && items.length > 0 && items.length <= 50) {
-        for (const vid of unifiedIds) {
-          if (!store[vid]) store[vid] = [];
-          const existingIds = new Set(store[vid].map((q) => q.id));
-          let changed = false;
-
-          for (const localQ of items) {
-            if (!localQ || !isValidResourceId(localQ.id) || typeof localQ.question !== "string") continue;
-            const sanitized = sanitizeQAItemForClient(localQ as QAItem);
-            if (!existingIds.has(sanitized.id)) {
-              store[vid].unshift({ ...sanitized, videoId: vid });
-              existingIds.add(sanitized.id);
-              changed = true;
-              await persistQuestionToSupabase(dbClient, vid, sanitized);
-            }
-          }
-          if (changed) {
-            saveStore(store);
-          }
-        }
-      }
-      return NextResponse.json({
-        success: true,
-        questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-      });
+      // Disabled for non-superadmins; relational DB is authoritative.
+      const merged = mergeQuestionLists(
+        getLocalBaselineForVideo(videoId),
+        (await fetchRelationalQuestions(dbClient, videoId)) || []
+      );
+      return NextResponse.json({ success: true, questions: merged });
     }
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
@@ -759,14 +540,16 @@ export async function POST(req: NextRequest) {
   }
 }
 
-// DELETE: Strictly Verified SuperAdmin ONLY (never trusts userEmail from request body)
+// DELETE: Strictly Verified SuperAdmin ONLY (+ AAL2 if MFA enrolled) + Immutable Audit Log
 export async function DELETE(req: NextRequest) {
   try {
     const auth = await getVerifiedRequestAuth(req);
     if (!auth) {
       return NextResponse.json({ error: "Pengesahan akaun diperlukan." }, { status: 401 });
     }
-
+    if (auth.mfaRequired) {
+      return NextResponse.json({ error: "Pengesahan 2FA (AAL2) diperlukan.", code: "MFA_REQUIRED" }, { status: 403 });
+    }
     if (!auth.isSuperAdmin) {
       return NextResponse.json(
         { error: "Akses ditolak: Hanya Superadmin yang disahkan dibenarkan memadam komen." },
@@ -775,7 +558,6 @@ export async function DELETE(req: NextRequest) {
     }
 
     const { videoId, questionId, replyId } = await req.json();
-
     if (!isValidResourceId(videoId) || !isValidResourceId(questionId)) {
       return NextResponse.json({ error: "videoId dan questionId yang sah diperlukan." }, { status: 400 });
     }
@@ -783,44 +565,38 @@ export async function DELETE(req: NextRequest) {
       return NextResponse.json({ error: "replyId tidak sah." }, { status: 400 });
     }
 
-    const dbClient = getDbClientForRequest(auth.token);
-    const store = loadStore();
-    const unifiedIds = getUnifiedVideoIds(videoId);
+    const adminClient = getSupabaseAdminClient();
+    const dbClient = adminClient || createUserSupabaseClient(auth.token);
 
-    if (replyId) {
-      for (const vid of unifiedIds) {
-        if (store[vid]) {
-          let targetQ: QAItem | null = null;
-          store[vid] = store[vid].map((q) => {
-            if (q.id === questionId) {
-              const updated = {
-                ...q,
-                replies: q.replies.filter((r) => r.id !== replyId),
-              };
-              targetQ = updated;
-              return updated;
-            }
-            return q;
-          });
-          if (targetQ) {
-            await persistQuestionToSupabase(dbClient, vid, targetQ);
-          }
-        }
-      }
-    } else {
-      for (const vid of unifiedIds) {
-        if (store[vid]) {
-          store[vid] = store[vid].filter((q) => q.id !== questionId);
-        }
-        await deleteQuestionFromSupabase(dbClient, vid, questionId);
+    if (adminClient) {
+      if (replyId) {
+        await adminClient.from("qa_replies").delete().eq("id", replyId).eq("question_id", questionId);
+        await recordSecurityAuditLog({
+          actorId: auth.user.id,
+          actorEmail: auth.email,
+          action: "qa_reply_deleted",
+          targetType: "qa_replies",
+          targetId: replyId,
+          metadata: { videoId, questionId },
+        });
+      } else {
+        await adminClient.from("qa_questions").delete().eq("id", questionId);
+        await recordSecurityAuditLog({
+          actorId: auth.user.id,
+          actorEmail: auth.email,
+          action: "qa_question_deleted",
+          targetType: "qa_questions",
+          targetId: questionId,
+          metadata: { videoId },
+        });
       }
     }
 
-    saveStore(store);
-    return NextResponse.json({
-      success: true,
-      questions: (store[videoId] || []).map(sanitizeQAItemForClient),
-    });
+    const merged = mergeQuestionLists(
+      getLocalBaselineForVideo(videoId),
+      (await fetchRelationalQuestions(dbClient, videoId)) || []
+    );
+    return NextResponse.json({ success: true, questions: merged });
   } catch (err) {
     console.error("Error in DELETE /api/qa:", err);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });

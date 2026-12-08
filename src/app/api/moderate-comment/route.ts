@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkQuickAbusive } from "@/utils/moderation";
-import { checkRateLimit, getVerifiedRequestAuth } from "@/lib/serverAuth";
+import { checkDistributedRateLimit, getVerifiedRequestAuth } from "@/lib/serverAuth";
 
 const MAX_MODERATION_TEXT_LENGTH = 2000;
 
@@ -43,7 +43,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Pengesahan akaun diperlukan." }, { status: 401 });
     }
 
-    const limit = checkRateLimit(`moderate:${auth.user.id}`, 30, 10 * 60 * 1000);
+    const limit = await checkDistributedRateLimit(`moderate:${auth.user.id}`, 30, 10 * 60 * 1000);
     if (!limit.allowed) {
       return NextResponse.json(
         { error: "Terlalu banyak cubaan menghantar komen. Sila tunggu sebentar." },

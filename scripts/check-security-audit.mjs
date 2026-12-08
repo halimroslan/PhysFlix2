@@ -27,6 +27,11 @@ await db.exec(`
     email_confirmed_at timestamptz,
     raw_user_meta_data jsonb DEFAULT '{}'::jsonb
   );
+  CREATE TABLE auth.mfa_factors (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    status text NOT NULL
+  );
   CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
     SELECT nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
   $$;
@@ -45,6 +50,7 @@ for (const migration of [
   '../supabase/migrations/202611250003_second_developer.sql',
   '../supabase/migrations/202611280001_school_code_requests.sql',
   '../supabase/migrations/202612080001_security_audit_hardening.sql',
+  '../supabase/migrations/202612080002_enterprise_security_hardening.sql',
 ]) {
   await db.exec(readFileSync(new URL(migration, import.meta.url), 'utf8'));
 }
@@ -319,4 +325,66 @@ assert.equal((await db.query('SELECT public.is_verified_superadmin() AS ok')).ro
 assert.equal((await db.query('SELECT public.is_teacher_approver() AS ok')).rows[0].ok, true);
 assert.equal((await db.query('SELECT * FROM public.teacher_accounts')).rows.length, 2, 'Verified developer sees all teacher accounts');
 
-console.log('ALL PGLITE MULTI-ROLE SECURITY AUDIT TESTS PASSED (anon, student, cross-user, pending/approved teacher, unverified/other/verified admins).');
+// =========================================================================
+// 5. ENTERPRISE 9.5/10 CONTROLS (202612080002):
+//    DISTRIBUTED RATE LIMITING, RELATIONAL Q&A, IMMUTABLE AUDIT LOGS, AAL2 MFA
+// =========================================================================
+
+// 5a. security_rate_limits & consume_rate_limit denied to anon & authenticated directly
+await asAnon();
+await assert.rejects(db.query('SELECT * FROM public.security_rate_limits'));
+await assert.rejects(db.query("SELECT * FROM public.consume_rate_limit('x:1', 5, 60)"));
+await assert.rejects(db.query('SELECT * FROM public.security_audit_logs'));
+await assert.rejects(db.query('SELECT * FROM public.qa_questions'));
+await assert.rejects(db.query('SELECT * FROM public.qa_replies'));
+
+await asUser(ids.studentB);
+await assert.rejects(db.query('SELECT * FROM public.security_rate_limits'));
+await assert.rejects(db.query("SELECT * FROM public.consume_rate_limit('x:1', 5, 60)"));
+assert.equal((await db.query('SELECT * FROM public.security_audit_logs')).rows.length, 0, 'Student must not read security_audit_logs');
+await assert.rejects(db.query("INSERT INTO public.security_audit_logs(action, target_type) VALUES ('fake', 'fake')"));
+
+// 5b. School-code anti-brute-force rate limit (15 lookups allowed, 16th rejected by PostgreSQL!)
+for (let i = 1; i <= 15; i++) {
+  await db.query("SELECT * FROM public.find_report_school($1)", [`GUESS${String(i).padStart(3, '0')}`]);
+}
+await assert.rejects(
+  db.query("SELECT * FROM public.find_report_school('GUESS016')"),
+  '16th school-code brute-force attempt within 10 minutes must be blocked'
+);
+
+// 5c. Relational qa_questions & qa_replies: read-only for authenticated, zero direct writes
+assert.equal((await db.query('SELECT * FROM public.qa_questions')).rows.length >= 0, true);
+await assert.rejects(
+  db.query("INSERT INTO public.qa_questions(id, video_id, author_name, question) VALUES ('q-direct', 'v1', 'Hacker', 'Inject')")
+);
+await assert.rejects(db.query('DELETE FROM public.qa_questions'));
+await assert.rejects(db.query('TRUNCATE public.qa_questions'));
+await assert.rejects(
+  db.query("INSERT INTO public.qa_replies(id, question_id, author_name, text) VALUES ('r-direct', 'q1', 'Hacker', 'Inject')")
+);
+
+// 5d. Immutable audit logs recorded automatically on teacher approval & video_stats reset; cannot be updated/deleted even as owner!
+await asUser(ids.dev1);
+const auditRows = (await db.query('SELECT action, target_type FROM public.security_audit_logs ORDER BY created_at ASC')).rows;
+assert(auditRows.some((r) => r.action === 'teacher_request_approved'), 'Audit log must record teacher_request_approved');
+assert(auditRows.some((r) => r.action === 'video_stats_reset'), 'Audit log must record video_stats_reset');
+await db.exec('RESET ROLE');
+await assert.rejects(db.query("UPDATE public.security_audit_logs SET action = 'tampered'"), 'Audit logs must be immutable against UPDATE');
+await assert.rejects(db.query('DELETE FROM public.security_audit_logs'), 'Audit logs must be immutable against DELETE');
+
+// 5e. Conditional AAL2 MFA enforcement: enrolling verified TOTP immediately locks AAL1 out of admin/approver roles!
+await db.query("INSERT INTO auth.mfa_factors(user_id, status) VALUES ($1, 'verified')", [ids.dev1]);
+await db.exec(`SET ROLE authenticated; SET request.jwt.claim.sub = '${ids.dev1}'; SET request.jwt.claim.aal = 'aal1';`);
+assert.equal((await db.query('SELECT public.is_teacher_approver() AS ok')).rows[0].ok, false, 'Enrolled MFA developer at AAL1 must be denied is_teacher_approver()');
+assert.equal((await db.query('SELECT public.is_verified_superadmin() AS ok')).rows[0].ok, false, 'Enrolled MFA developer at AAL1 must be denied is_verified_superadmin()');
+assert.equal((await db.query('SELECT * FROM public.profiles')).rows.length, 1, 'Enrolled MFA developer at AAL1 sees only own profile');
+assert.equal((await db.query('SELECT * FROM public.security_audit_logs')).rows.length, 0, 'Enrolled MFA developer at AAL1 cannot read audit logs');
+
+await db.exec(`SET request.jwt.claim.aal = 'aal2';`);
+assert.equal((await db.query('SELECT public.is_teacher_approver() AS ok')).rows[0].ok, true, 'Enrolled MFA developer at AAL2 must pass is_teacher_approver()');
+assert.equal((await db.query('SELECT public.is_verified_superadmin() AS ok')).rows[0].ok, true, 'Enrolled MFA developer at AAL2 must pass is_verified_superadmin()');
+assert.equal((await db.query('SELECT * FROM public.profiles')).rows.length, seedUsers.length, 'Enrolled MFA developer at AAL2 sees all profiles');
+assert((await db.query('SELECT * FROM public.security_audit_logs')).rows.length >= 2, 'Enrolled MFA developer at AAL2 reads audit logs');
+
+console.log('ALL PGLITE MULTI-ROLE & ENTERPRISE 9.5/10 SECURITY AUDIT TESTS PASSED (anon, student, cross-user, teacher, rate-limit brute-force, relational Q&A, immutable audit logs, AAL2 MFA enforcement).');

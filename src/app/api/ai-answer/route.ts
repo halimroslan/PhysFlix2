@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  checkRateLimit,
+  checkDistributedRateLimit,
   getVerifiedRequestAuth,
   isValidResourceId,
   signAiReplyPayload,
@@ -69,7 +69,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Pengesahan akaun diperlukan." }, { status: 401 });
     }
 
-    const limit = checkRateLimit(`ai-answer:${auth.user.id}`, 20, 10 * 60 * 1000);
+    const limit = await checkDistributedRateLimit(`ai-answer:${auth.user.id}`, 20, 10 * 60 * 1000);
     if (!limit.allowed) {
       return NextResponse.json(
         { error: "Terlalu banyak permintaan AI Tutor. Sila tunggu sebentar." },

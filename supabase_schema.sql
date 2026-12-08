@@ -136,3 +136,4 @@ CREATE TRIGGER on_auth_user_created
 -- supabase/migrations/202611250003_second_developer.sql
 -- supabase/migrations/202611280001_school_code_requests.sql
 -- supabase/migrations/202612080001_security_audit_hardening.sql
+-- supabase/migrations/202612080002_enterprise_security_hardening.sql

@@ -119,6 +119,12 @@ export async function GET(req: NextRequest) {
   if (!auth) {
     return NextResponse.json({ error: "Pengesahan akaun diperlukan." }, { status: 401 });
   }
+  if (auth.mfaRequired) {
+    return NextResponse.json(
+      { error: "Pengesahan 2FA (AAL2) diperlukan untuk mengakses telemetri AI.", code: "MFA_REQUIRED" },
+      { status: 403 }
+    );
+  }
   if (!auth.isSuperAdmin) {
     return NextResponse.json(
       { error: "Akses ditolak: Hanya Superadmin yang disahkan dibenarkan mengakses telemetri AI." },

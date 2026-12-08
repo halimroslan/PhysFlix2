@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  checkRateLimit,
+  checkDistributedRateLimit,
   createUserSupabaseClient,
   getSupabaseAdminClient,
   getVerifiedRequestAuth,
+  recordSecurityAuditLog,
   resolveSafeAppOrigin,
 } from "@/lib/serverAuth";
 import { getToyyibPayConfig, signReturnState } from "@/lib/toyyibpay";
@@ -18,7 +19,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const limit = checkRateLimit(`create-bill:${auth.user.id}`, 10, 10 * 60 * 1000);
+    const limit = await checkDistributedRateLimit(`create-bill:${auth.user.id}`, 10, 10 * 60 * 1000);
     if (!limit.allowed) {
       return NextResponse.json(
         { error: "Terlalu banyak cubaan mencipta bil. Sila tunggu sebentar." },
@@ -147,6 +148,14 @@ export async function POST(req: NextRequest) {
     if (Array.isArray(data) && typeof data[0]?.BillCode === "string" && /^[A-Za-z0-9_-]{4,40}$/.test(data[0].BillCode)) {
       const billCode = data[0].BillCode;
       const paymentUrl = `${config.baseUrl}/${billCode}`;
+      await recordSecurityAuditLog({
+        actorId: userId,
+        actorEmail: emailClean,
+        action: "payment_bill_created",
+        targetType: "profiles",
+        targetId: userId,
+        metadata: { orderId, billCode, amount: isDev ? "1.99" : "30.00", isDev },
+      });
       return NextResponse.json({
         success: true,
         billCode,

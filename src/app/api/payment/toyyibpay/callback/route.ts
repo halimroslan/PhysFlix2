@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseAdminClient } from "@/lib/serverAuth";
+import { getSupabaseAdminClient, recordSecurityAuditLog } from "@/lib/serverAuth";
 import { verifyToyyibPayTransaction } from "@/lib/toyyibpay";
 
 export async function POST(req: NextRequest) {
@@ -17,6 +17,12 @@ export async function POST(req: NextRequest) {
     const verified = await verifyToyyibPayTransaction(billcode, orderId);
     if (!verified?.paid) {
       console.warn("ToyyibPay callback rejected: transaction could not be verified.", { billcode, orderId });
+      await recordSecurityAuditLog({
+        action: "payment_callback_rejected_unverified",
+        targetType: "payment_callback",
+        targetId: orderId || billcode,
+        metadata: { billcode },
+      });
       return new NextResponse("Unverified", { status: 400 });
     }
 
@@ -43,6 +49,13 @@ export async function POST(req: NextRequest) {
       console.error("Callback database sync failed:", error.message);
       return new NextResponse("Error", { status: 500 });
     }
+
+    await recordSecurityAuditLog({
+      action: "premium_activated_callback",
+      targetType: "profiles",
+      targetId: verified.orderId || orderId,
+      metadata: { billCode: verified.billCode, amount: verified.amount },
+    });
 
     return new NextResponse("OK", { status: 200 });
   } catch (error) {

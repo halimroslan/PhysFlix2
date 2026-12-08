@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseAdminClient, resolveSafeAppOrigin } from "@/lib/serverAuth";
+import { getSupabaseAdminClient, recordSecurityAuditLog, resolveSafeAppOrigin } from "@/lib/serverAuth";
 import { verifyReturnState, verifyToyyibPayTransaction } from "@/lib/toyyibpay";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,6 +18,12 @@ export async function GET(req: NextRequest) {
     if (statusId === "1") {
       // 1. Validate HMAC return state so userId/orderId cannot be tampered with in query params.
       if (!UUID_REGEX.test(userId) || !verifyReturnState(userId, orderId, sig)) {
+        await recordSecurityAuditLog({
+          action: "payment_return_rejected_hmac",
+          targetType: "payment_return",
+          targetId: orderId || billcode || "unknown",
+          metadata: { billcode, statusId },
+        });
         const failUrl = new URL("/", origin);
         failUrl.searchParams.set("payment", "unverified");
         return NextResponse.redirect(failUrl);
@@ -26,6 +32,13 @@ export async function GET(req: NextRequest) {
       // 2. Authoritatively verify settlement directly with ToyyibPay API.
       const verified = await verifyToyyibPayTransaction(billcode, orderId);
       if (!verified?.paid) {
+        await recordSecurityAuditLog({
+          actorId: userId,
+          action: "payment_return_rejected_unverified",
+          targetType: "payment_return",
+          targetId: orderId || billcode || "unknown",
+          metadata: { billcode },
+        });
         const failUrl = new URL("/", origin);
         failUrl.searchParams.set("payment", "unverified");
         return NextResponse.redirect(failUrl);
@@ -60,6 +73,14 @@ export async function GET(req: NextRequest) {
         pendingUrl.searchParams.set("payment", "pending");
         return NextResponse.redirect(pendingUrl);
       }
+
+      await recordSecurityAuditLog({
+        actorId: userId,
+        action: "premium_activated_return",
+        targetType: "profiles",
+        targetId: userId,
+        metadata: { billCode: verified.billCode, orderId: verified.orderId || orderId, amount: verified.amount },
+      });
 
       const redirectUrl = new URL("/", origin);
       redirectUrl.searchParams.set("payment", "success");

@@ -1,6 +1,7 @@
 "use client";
 
 import { TeacherRequestsCard } from "./TeacherRequestsCard";
+import { SecurityControlCard } from "./SecurityControlCard";
 import React, { useEffect, useState } from "react";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import { authFetch } from "@/lib/authFetch";
@@ -346,6 +347,7 @@ export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaRepl
     return (
       <div className="space-y-6">
       <TeacherRequestsCard />
+      <SecurityControlCard />
       <div className="flex flex-col items-center justify-center py-32 space-y-4 text-red-400">
         <Activity className="w-12 h-12 mb-2 opacity-50" />
         <span className="font-bold text-xl">Ralat Supabase:</span>
@@ -438,6 +440,7 @@ export const AnalyticBoard: React.FC<AnalyticBoardProps> = ({ onNavigateToQaRepl
       )}
 
       <TeacherRequestsCard />
+      <SecurityControlCard />
 
       {/* Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

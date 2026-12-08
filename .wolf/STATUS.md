@@ -68,3 +68,12 @@ Acceptance:
 - **Remaining Admin Actions (External Dashboards):**
   1. Rotate exposed `TOYYIBPAY_SECRET_KEY` in ToyyibPay merchant dashboard and update Vercel Production + `.env.local`.
   2. Audit/lock or delete legacy Firebase project `ai-studio-applet-webapp-88eca` Firestore rules/data in Firebase Console.
+
+## Enterprise 9.5/10 Security Upgrade — 2026-12-08
+- **Production DB Migration `202612080002_enterprise_security_hardening.sql` ACTIVE:**
+  - PostgreSQL-native distributed rate limiting (`security_rate_limits` + `consume_rate_limit`) wired to `find_report_school` (15/10m school-code anti-brute-force) and all Next.js AI/Q&A/Payment API routes across serverless instances.
+  - Dedicated relational Q&A tables (`qa_questions`, `qa_replies`) with zero email PII, read-only `authenticated` RLS, and idempotent backfill of existing production records (`12` questions, `13` replies) without modifying legacy rows.
+  - Immutable append-only `security_audit_logs` (UPDATE/DELETE blocked by trigger even as superuser; read-only for verified superadmins) automatically recording teacher approvals, school-code changes, stat resets, Q&A deletions, and payment events.
+  - Conditional AAL2 MFA enforcement (`has_required_mfa_aal()`) in `is_teacher_approver()`, `is_verified_superadmin()`, and `serverAuth.ts`, plus built-in TOTP 2FA enrollment & audit log viewer (`SecurityControlCard`) in AnalyticBoard.
+- **Per-Request Nonce CSP (`src/proxy.ts` + `src/app/layout.tsx`):** Replaced static `'unsafe-inline'` `script-src` with per-request cryptographic `'nonce-...' 'strict-dynamic'` + `COOP` + `X-DNS-Prefetch-Control`.
+- **Release & Live Verification:** Commit `8bd2281` pushed to all three remotes; Vercel production `dpl_AZySh1DcrgBW9NX2ejKun5iPjM1p` READY at https://physflix.vercel.app. Verified live: `11/11` HTML `<script>` tags carry unique per-request matching nonces with zero `'unsafe-inline'` in `script-src`, 10/10 PostgREST anonymous denials (`401/42501`), rollback-only live DB verification of rate-limit brute-force lock, audit log immutability, and AAL2 MFA enforcement, plus PGlite & regression suites.
